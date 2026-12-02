@@ -91,16 +91,43 @@ export default function App() {
   };
 
   useEffect(() => {
+    let mounted = true;
+
     supabase.auth.getSession().then(({ data: { session } }) => {
+      if (!mounted) return;
       setSession(session);
-      if (session) fetchProfileAndData(session.user.id, session.user.email);
-      else setLoading(false);
+      if (session) {
+        fetchProfileAndData(session.user.id, session.user.email, true);
+      } else {
+        setLoading(false);
+      }
     });
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, session) => {
-      setSession(session);
-      if (session) fetchProfileAndData(session.user.id, session.user.email);
-      else { setProfile(null); setLoading(false); }
+    const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
+      if (!mounted) return;
+
+      // Ignora refrescos silenciosos de token al cambiar de pestaña
+      if (event === 'TOKEN_REFRESHED') {
+        if (session) setSession(session);
+        return;
+      }
+
+      if (event === 'SIGNED_OUT' || !session) {
+        setSession(null);
+        setProfile(null);
+        setLoading(false);
+        return;
+      }
+
+      if (event === 'SIGNED_IN') {
+        setSession(session);
+        // Solo muestra pantalla de carga si aún no tenemos el perfil cargado
+        setProfile(prevProfile => {
+          const yaCargado = prevProfile && prevProfile.id === session.user.id;
+          fetchProfileAndData(session.user.id, session.user.email, !yaCargado);
+          return prevProfile;
+        });
+      }
     });
 
     const timer = setInterval(() => {
@@ -110,30 +137,34 @@ export default function App() {
     }, 1000);
 
     return () => {
+      mounted = false;
       subscription.unsubscribe();
       clearInterval(timer);
     };
   }, []);
 
   useEffect(() => {
-    if (session) {
+    if (session && profile) {
       loadVehiclesByView(vistaActual);
     }
   }, [vistaActual, orden]);
 
-  async function fetchProfileAndData(userId, userEmail) {
-    setLoading(true);
-    const { data: prof } = await supabase.from('profiles').select('*').eq('id', userId).single();
-    if (prof) {
-      prof.email = userEmail;
+  async function fetchProfileAndData(userId, userEmail, showFullLoader = false) {
+    if (showFullLoader) setLoading(true);
+    try {
+      const { data: prof } = await supabase.from('profiles').select('*').eq('id', userId).single();
+      if (prof) {
+        prof.email = userEmail;
+      }
+      setProfile(prof);
+
+      const { data: profilesData } = await supabase.from('profiles').select('*');
+      if (profilesData) setAllProfiles(profilesData);
+
+      await loadAllData();
+    } finally {
+      if (showFullLoader) setLoading(false);
     }
-    setProfile(prof);
-
-    const { data: profilesData } = await supabase.from('profiles').select('*');
-    if (profilesData) setAllProfiles(profilesData);
-
-    await loadAllData();
-    setLoading(false);
   }
 
   async function loadAllData() {
@@ -1101,7 +1132,7 @@ export default function App() {
                 <div><strong>Precio Actual:</strong> ${Number(selectedCarDetail.precio).toLocaleString()}</div>
                 <div style={{ gridColumn: '1 / -1' }}><strong>Estado Actual:</strong> {selectedCarDetail.estado.toUpperCase().replaceAll('_', ' ')}</div>
                 {esAdmin && (
-                  <div style={{ gridColumn: '1 / -1' }}><strong>Tiempo in Stock:</strong> {calcularDiasEnStock(selectedCarDetail.creado_el)}</div>
+                  <div style={{ gridColumn: '1 / -1' }}><strong>Tiempo en Stock:</strong> {calcularDiasEnStock(selectedCarDetail.creado_el)}</div>
                 )}
               </div>
 
