@@ -3,6 +3,7 @@ import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const SUPABASE_URL = 'https://kywnmjiweynyobkfvsex.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_3KVBLDNlHZOekrCnmDz3Cg_9P7pWgRG';
+const SUPER_ADMIN_EMAIL = 'pgerardo92@gmail.com';
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
@@ -21,7 +22,7 @@ export default function App() {
   const [allProfiles, setAllProfiles] = useState([]);
   const [updatingRoleUserId, setUpdatingRoleUserId] = useState(null);
 
-  // Historial de accesos / login_logs y presencia en línea (solo admins)
+  // Historial de accesos / login_logs y presencia en línea (solo Gerardo)
   const [loginLogs, setLoginLogs] = useState([]);
   const [mostrarLogsLogin, setMostrarLogsLogin] = useState(true);
   const [filtroLogUsuario, setFiltroLogUsuario] = useState('');
@@ -71,6 +72,10 @@ export default function App() {
   const [uploading, setUploading] = useState(false);
 
   const [currentTime, setCurrentTime] = useState(new Date());
+
+  const esSuperAdminGerardo =
+    (session?.user?.email && session.user.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) ||
+    (profile?.email && profile.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase());
 
   async function sincronizarConGoogleSheets(refNo, estado, clienteNombre, vendedorNombre) {
     if (!refNo) return;
@@ -228,12 +233,12 @@ export default function App() {
     };
   }, [session?.user?.id]);
 
-  // Suscripción Realtime para admins: refresca presencia y logins cuando entra/sale un usuario
+  // Suscripción Realtime exclusiva para Gerardo: refresca presencia y logins
   useEffect(() => {
-    if (!session || profile?.rol !== 'admin') return;
+    if (!session || !esSuperAdminGerardo) return;
 
     const channel = supabase
-      .channel('admin-presencia-logins')
+      .channel('gerardo-presencia-logins')
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'profiles' },
@@ -259,7 +264,7 @@ export default function App() {
     return () => {
       supabase.removeChannel(channel);
     };
-  }, [session?.user?.id, profile?.rol]);
+  }, [session?.user?.id, esSuperAdminGerardo]);
 
   useEffect(() => {
     if (session && profile) {
@@ -285,7 +290,8 @@ export default function App() {
       const { data: profilesData } = await supabase.from('profiles').select('*');
       if (profilesData) setAllProfiles(profilesData);
 
-      await loadAllData(prof?.rol === 'admin');
+      const esGerardo = (userEmail && userEmail.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase());
+      await loadAllData(esGerardo);
     } finally {
       if (showFullLoader) setLoading(false);
     }
@@ -299,8 +305,10 @@ export default function App() {
   }
 
   async function handleChangeUserRole(targetUser, nuevoRol) {
-    if (!profile || profile.rol !== 'admin') return;
-    if (!targetUser || targetUser.id === profile.id) {
+    if (!esSuperAdminGerardo) {
+      return alert('Solo Gerardo tiene permiso para modificar roles.');
+    }
+    if (!targetUser || targetUser.id === profile?.id) {
       return alert('No podés cambiar tu propio rol desde este panel.');
     }
 
@@ -318,7 +326,7 @@ export default function App() {
       }
 
       if (!data || data.length === 0) {
-        alert('Supabase no actualizó ninguna fila. Revisá que la tabla "profiles" tenga una política RLS de UPDATE habilitada para administradores.');
+        alert('Supabase no actualizó ninguna fila. Revisá la política RLS de UPDATE en "profiles" para tu correo.');
         return;
       }
 
@@ -331,7 +339,7 @@ export default function App() {
     }
   }
 
-  async function loadAllData(esAdminActual = profile?.rol === 'admin') {
+  async function loadAllData(esGerardoActual = esSuperAdminGerardo) {
     const { data: rData } = await supabase.from('reservations').select('*, profiles(nombre, email)').order('fecha_inicio', { ascending: false });
     const reservasActualizadas = rData || [];
     setReservations(reservasActualizadas);
@@ -342,7 +350,7 @@ export default function App() {
     const { data: hData } = await supabase.from('historial_precios').select('*, profiles(nombre)').order('fecha', { ascending: false });
     if (hData) setHistorialPrecios(hData || []);
 
-    if (esAdminActual) {
+    if (esGerardoActual) {
       const { data: profilesRefrescados } = await supabase.from('profiles').select('*');
       if (profilesRefrescados) setAllProfiles(profilesRefrescados);
 
@@ -986,7 +994,7 @@ export default function App() {
     if (userProfile.is_online === false) return false;
     if (!userProfile.last_seen_at) return false;
     const diffMs = currentTime.getTime() - new Date(userProfile.last_seen_at).getTime();
-    return diffMs <= 75 * 1000; // Activo en los últimos 75 segundos
+    return diffMs <= 75 * 1000;
   }
 
   const perfilesFiltradosPresencia = allProfiles.filter(u => {
@@ -1037,7 +1045,7 @@ export default function App() {
       <header style={{ background: '#0f172a', color: '#fff', padding: '14px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
         <strong>🚗 GS Import Export — Reservas</strong>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          {esAdmin && (
+          {esSuperAdminGerardo && (
             <button
               type="button"
               onClick={() => {
@@ -1065,11 +1073,11 @@ export default function App() {
       </header>
 
       <div style={{ maxWidth: 1100, margin: '24px auto', padding: '0 16px' }}>
-        {esAdmin && mostrarLogsLogin && (
+        {esSuperAdminGerardo && mostrarLogsLogin && (
           <div style={{ background: '#fff', padding: 18, borderRadius: 10, marginBottom: 24, border: '1px solid #cbd5e1', boxShadow: '0 2px 6px rgba(15,23,42,0.05)' }}>
             <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
               <div>
-                <h3 style={{ margin: 0 }}>🕒 Estado de Conexión e Historial de Inicios de Sesión (Solo Admins)</h3>
+                <h3 style={{ margin: 0 }}>🕒 Estado de Conexión e Historial de Inicios de Sesión (Solo Gerardo)</h3>
                 <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
                   Horario de Paraguay (America/Asuncion) — Estado actual + historial de logins
                 </div>
@@ -1219,9 +1227,9 @@ export default function App() {
           </div>
         )}
 
-        {esAdmin && (
+        {esSuperAdminGerardo && (
           <div style={{ background: '#fff', padding: 18, borderRadius: 10, marginBottom: 24, border: '1px solid #e2e8f0' }}>
-            <h3 style={{ marginTop: 0, marginBottom: 12 }}>👥 Gestión de Roles del Equipo</h3>
+            <h3 style={{ marginTop: 0, marginBottom: 12 }}>👥 Gestión de Roles del Equipo (Solo Gerardo)</h3>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
               {allProfiles.map(u => {
                 const esEzequiel = u.nombre && u.nombre.toLowerCase().includes('ezequiel');
