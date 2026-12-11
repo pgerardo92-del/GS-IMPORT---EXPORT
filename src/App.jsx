@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import { createClient } from 'https://esm.sh/@supabase/supabase-js@2';
 
 const SUPABASE_URL = 'https://kywnmjiweynyobkfvsex.supabase.co';
@@ -19,7 +19,16 @@ export default function App() {
   const [reservations, setReservations] = useState([]);
   const [receipts, setReceipts] = useState([]);
   const [allProfiles, setAllProfiles] = useState([]);
-  
+  const [updatingRoleUserId, setUpdatingRoleUserId] = useState(null);
+
+  // Historial de accesos / login_logs y presencia en línea (solo admins)
+  const [loginLogs, setLoginLogs] = useState([]);
+  const [mostrarLogsLogin, setMostrarLogsLogin] = useState(true);
+  const [filtroLogUsuario, setFiltroLogUsuario] = useState('');
+  const [filtroLogTexto, setFiltroLogTexto] = useState('');
+  const [errorLogsMsg, setErrorLogsMsg] = useState('');
+  const ultimoLoginRegistradoRef = useRef({ userId: null, timestamp: 0 });
+
   const [historialPrecios, setHistorialPrecios] = useState([]);
 
   const [vistaActual, setVistaActual] = useState('todos'); 
@@ -33,6 +42,11 @@ export default function App() {
 
   const [showMasiveExtendModal, setShowMasiveExtendModal] = useState(false);
   const [masiveFechaExt, setMasiveFechaExt] = useState('');
+
+  const [showMasiveReserveModal, setShowMasiveReserveModal] = useState(false);
+  const [masiveClienteNombre, setMasiveClienteNombre] = useState('');
+  const [masiveClienteDoc, setMasiveClienteDoc] = useState('');
+  const [masiveHorasReserva, setMasiveHorasReserva] = useState(48);
 
   const [filters, setFilters] = useState({
     marca: '',
@@ -87,8 +101,55 @@ export default function App() {
       if (userEmail === 'aracelylarrosa2005@gmail.com') return 'Vendedora';
       return 'Vendedor';
     }
-    return rol;
+    return rol || 'Usuario';
   };
+
+  async function actualizarPresencia(userId, enLinea = true) {
+    if (!userId) return;
+    const ahoraIso = new Date().toISOString();
+    const { error } = await supabase
+      .from('profiles')
+      .update({
+        last_seen_at: ahoraIso,
+        is_online: enLinea
+      })
+      .eq('id', userId);
+
+    if (error) {
+      console.error('Error actualizando presencia:', error.message);
+    }
+  }
+
+  async function registrarLoginEnBD(userId, userEmail, profData, forzarRegistro = false) {
+    if (!userId) return;
+    const ahora = Date.now();
+
+    await actualizarPresencia(userId, true);
+
+    if (
+      !forzarRegistro &&
+      ultimoLoginRegistradoRef.current.userId === userId &&
+      ahora - ultimoLoginRegistradoRef.current.timestamp < 60000
+    ) {
+      return;
+    }
+
+    ultimoLoginRegistradoRef.current = { userId, timestamp: ahora };
+
+    const { error } = await supabase.from('login_logs').insert([{
+      user_id: userId,
+      email: userEmail || profData?.email || 'sin_correo',
+      user_name: profData?.nombre || userEmail || 'Usuario',
+      rol: profData?.rol || 'vendedor'
+    }]);
+
+    if (error) {
+      console.error('No se pudo guardar el registro de login:', error.message);
+      setErrorLogsMsg('Error al guardar login en BD: ' + error.message);
+    } else {
+      setErrorLogsMsg('');
+    }
+  }
 
   useEffect(() => {
     let mounted = true;
@@ -97,7 +158,7 @@ export default function App() {
       if (!mounted) return;
       setSession(session);
       if (session) {
-        fetchProfileAndData(session.user.id, session.user.email, true);
+        fetchProfileAndData(session.user.id, session.user.email, true, false);
       } else {
         setLoading(false);
       }
@@ -106,25 +167,27 @@ export default function App() {
     const { data: { subscription } } = supabase.auth.onAuthStateChange((event, session) => {
       if (!mounted) return;
 
-      // Ignora refrescos silenciosos de token al cambiar de pestaña
       if (event === 'TOKEN_REFRESHED') {
-        if (session) setSession(session);
+        if (session) {
+          setSession(session);
+          actualizarPresencia(session.user.id, true);
+        }
         return;
       }
 
       if (event === 'SIGNED_OUT' || !session) {
         setSession(null);
         setProfile(null);
+        setLoginLogs([]);
         setLoading(false);
         return;
       }
 
       if (event === 'SIGNED_IN') {
         setSession(session);
-        // Solo muestra pantalla de carga si aún no tenemos el perfil cargado
         setProfile(prevProfile => {
           const yaCargado = prevProfile && prevProfile.id === session.user.id;
-          fetchProfileAndData(session.user.id, session.user.email, !yaCargado);
+          fetchProfileAndData(session.user.id, session.user.email, !yaCargado, !yaCargado);
           return prevProfile;
         });
       }
@@ -143,13 +206,68 @@ export default function App() {
     };
   }, []);
 
+  // Latido de presencia cada 20s mientras la sesión esté activa
+  useEffect(() => {
+    if (!session?.user?.id) return;
+    actualizarPresencia(session.user.id, true);
+
+    const heartbeat = setInterval(() => {
+      if (document.visibilityState === 'visible') {
+        actualizarPresencia(session.user.id, true);
+      }
+    }, 20000);
+
+    const handleBeforeUnload = () => {
+      actualizarPresencia(session.user.id, false);
+    };
+
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => {
+      clearInterval(heartbeat);
+      window.removeEventListener('beforeunload', handleBeforeUnload);
+    };
+  }, [session?.user?.id]);
+
+  // Suscripción Realtime para admins: refresca presencia y logins cuando entra/sale un usuario
+  useEffect(() => {
+    if (!session || profile?.rol !== 'admin') return;
+
+    const channel = supabase
+      .channel('admin-presencia-logins')
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'profiles' },
+        async () => {
+          const { data: profilesRefrescados } = await supabase.from('profiles').select('*');
+          if (profilesRefrescados) setAllProfiles(profilesRefrescados);
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: 'INSERT', schema: 'public', table: 'login_logs' },
+        async () => {
+          const { data: logsData } = await supabase
+            .from('login_logs')
+            .select('*')
+            .order('logged_in_at', { ascending: false })
+            .limit(200);
+          if (logsData) setLoginLogs(logsData);
+        }
+      )
+      .subscribe();
+
+    return () => {
+      supabase.removeChannel(channel);
+    };
+  }, [session?.user?.id, profile?.rol]);
+
   useEffect(() => {
     if (session && profile) {
       loadVehiclesByView(vistaActual);
     }
   }, [vistaActual, orden]);
 
-  async function fetchProfileAndData(userId, userEmail, showFullLoader = false) {
+  async function fetchProfileAndData(userId, userEmail, showFullLoader = false, debeRegistrarLogin = false) {
     if (showFullLoader) setLoading(true);
     try {
       const { data: prof } = await supabase.from('profiles').select('*').eq('id', userId).single();
@@ -158,28 +276,94 @@ export default function App() {
       }
       setProfile(prof);
 
+      if (debeRegistrarLogin) {
+        await registrarLoginEnBD(userId, userEmail, prof, true);
+      } else if (userId) {
+        await actualizarPresencia(userId, true);
+      }
+
       const { data: profilesData } = await supabase.from('profiles').select('*');
       if (profilesData) setAllProfiles(profilesData);
 
-      await loadAllData();
+      await loadAllData(prof?.rol === 'admin');
     } finally {
       if (showFullLoader) setLoading(false);
     }
   }
 
-  async function loadAllData() {
+  async function handleLogout() {
+    if (session?.user?.id) {
+      await actualizarPresencia(session.user.id, false);
+    }
+    await supabase.auth.signOut();
+  }
+
+  async function handleChangeUserRole(targetUser, nuevoRol) {
+    if (!profile || profile.rol !== 'admin') return;
+    if (!targetUser || targetUser.id === profile.id) {
+      return alert('No podés cambiar tu propio rol desde este panel.');
+    }
+
+    setUpdatingRoleUserId(targetUser.id);
+    try {
+      const { data, error } = await supabase
+        .from('profiles')
+        .update({ rol: nuevoRol })
+        .eq('id', targetUser.id)
+        .select('id, nombre, rol');
+
+      if (error) {
+        alert('Error al actualizar rol: ' + error.message);
+        return;
+      }
+
+      if (!data || data.length === 0) {
+        alert('Supabase no actualizó ninguna fila. Revisá que la tabla "profiles" tenga una política RLS de UPDATE habilitada para administradores.');
+        return;
+      }
+
+      setAllProfiles(prev =>
+        prev.map(p => (p.id === targetUser.id ? { ...p, rol: nuevoRol } : p))
+      );
+      alert(`✅ Rol de ${targetUser.nombre || 'usuario'} actualizado a "${getDisplayRole(nuevoRol, targetUser.email)}".`);
+    } finally {
+      setUpdatingRoleUserId(null);
+    }
+  }
+
+  async function loadAllData(esAdminActual = profile?.rol === 'admin') {
     const { data: rData } = await supabase.from('reservations').select('*, profiles(nombre, email)').order('fecha_inicio', { ascending: false });
-    if (rData) setReservations(rData || []);
+    const reservasActualizadas = rData || [];
+    setReservations(reservasActualizadas);
+
     const { data: pData } = await supabase.from('payment_receipts').select('*, profiles!payment_receipts_vendedor_id_fkey(nombre, email)').order('subido_el', { ascending: false });
     if (pData) setReceipts(pData || []);
     
     const { data: hData } = await supabase.from('historial_precios').select('*, profiles(nombre)').order('fecha', { ascending: false });
     if (hData) setHistorialPrecios(hData || []);
 
-    await loadVehiclesByView(vistaActual);
+    if (esAdminActual) {
+      const { data: profilesRefrescados } = await supabase.from('profiles').select('*');
+      if (profilesRefrescados) setAllProfiles(profilesRefrescados);
+
+      const { data: logsData, error: logsError } = await supabase
+        .from('login_logs')
+        .select('*')
+        .order('logged_in_at', { ascending: false })
+        .limit(200);
+
+      if (logsError) {
+        setErrorLogsMsg('No se pudieron cargar login_logs: ' + logsError.message);
+      } else {
+        setErrorLogsMsg('');
+        setLoginLogs(logsData || []);
+      }
+    }
+
+    await loadVehiclesByView(vistaActual, reservasActualizadas);
   }
 
-  async function loadVehiclesByView(vista) {
+  async function loadVehiclesByView(vista, reservasOverride = null) {
     let query = supabase.from('vehicles').select('*');
     
     if (vista === 'vendidos') {
@@ -203,7 +387,7 @@ export default function App() {
     const { data: vData } = await query;
     if (vData) {
       setVehicles(vData || []);
-      aplicarFiltrosLocales(vData || [], reservations, vistaActual, filters, orden);
+      aplicarFiltrosLocales(vData || [], reservasOverride ?? reservations, vistaActual, filters, orden);
     }
   }
 
@@ -269,8 +453,15 @@ export default function App() {
   async function handleLogin(e) {
     e.preventDefault();
     setAuthError('');
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) setAuthError('Correo o contraseña incorrectos.');
+    const { data, error } = await supabase.auth.signInWithPassword({ email, password });
+    if (error) {
+      setAuthError('Correo o contraseña incorrectos.');
+      return;
+    }
+    if (data?.user) {
+      const { data: prof } = await supabase.from('profiles').select('*').eq('id', data.user.id).single();
+      await registrarLoginEnBD(data.user.id, data.user.email, prof, true);
+    }
   }
 
   async function handleCreateVehicle(e) {
@@ -337,14 +528,85 @@ export default function App() {
     loadAllData();
   }
 
+  async function eliminarVehiculosEnBD(ids) {
+    const { data: resAsociadas } = await supabase
+      .from('reservations')
+      .select('id')
+      .in('vehicle_id', ids);
+
+    if (resAsociadas && resAsociadas.length > 0) {
+      const resIds = resAsociadas.map(r => r.id);
+      await supabase.from('payment_receipts').delete().in('reservation_id', resIds);
+    }
+
+    const { error: errRes } = await supabase.from('reservations').delete().in('vehicle_id', ids);
+    if (errRes) {
+      return { deletedIds: [], error: `No se pudieron eliminar las reservas asociadas: ${errRes.message}` };
+    }
+
+    const { error: errHist } = await supabase.from('historial_precios').delete().in('vehiculo_id', ids);
+    if (errHist) {
+      return { deletedIds: [], error: `No se pudo eliminar el historial de precios: ${errHist.message}` };
+    }
+
+    const { data: deletedRows, error: errVeh } = await supabase
+      .from('vehicles')
+      .delete()
+      .in('id', ids)
+      .select('id');
+
+    if (errVeh) {
+      return { deletedIds: [], error: errVeh.message };
+    }
+
+    const deletedIds = (deletedRows || []).map(r => r.id);
+    if (deletedIds.length === 0) {
+      return {
+        deletedIds: [],
+        error: 'Supabase no eliminó ninguna fila (0 afectadas). Revisá que la tabla "vehicles" tenga una política RLS de DELETE habilitada para tu usuario.'
+      };
+    }
+
+    return { deletedIds, error: null };
+  }
+
   async function handleDeleteVehicle(carId) {
     if (!confirm('¿Estás seguro de eliminar esta unidad permanentemente del sistema?')) return;
-    const { error } = await supabase.from('vehicles').delete().eq('id', carId);
+
+    const { deletedIds, error } = await eliminarVehiculosEnBD([carId]);
     if (error) {
-      alert('Error al eliminar: ' + error.message);
+      alert('Error al eliminar: ' + error);
+      return;
+    }
+
+    setVehicles(prev => prev.filter(v => !deletedIds.includes(v.id)));
+    setFilteredVehicles(prev => prev.filter(v => !deletedIds.includes(v.id)));
+    setSelectedVehicleIds(prev => prev.filter(id => !deletedIds.includes(id)));
+    await loadAllData();
+    alert('Vehículo eliminado con éxito.');
+  }
+
+  async function handleMasiveDelete() {
+    if (selectedVehicleIds.length === 0) return alert('No hay unidades seleccionadas.');
+    if (!confirm(`⚠️ ¿Estás seguro de ELIMINAR PERMANENTEMENTE las ${selectedVehicleIds.length} unidades seleccionadas? Esta acción no se puede deshacer.`)) return;
+
+    const totalSeleccionadas = selectedVehicleIds.length;
+    const { deletedIds, error } = await eliminarVehiculosEnBD(selectedVehicleIds);
+
+    if (error) {
+      alert('Error al eliminar unidades: ' + error);
+      return;
+    }
+
+    setVehicles(prev => prev.filter(v => !deletedIds.includes(v.id)));
+    setFilteredVehicles(prev => prev.filter(v => !deletedIds.includes(v.id)));
+    setSelectedVehicleIds([]);
+    await loadAllData();
+
+    if (deletedIds.length < totalSeleccionadas) {
+      alert(`Se eliminaron ${deletedIds.length} de ${totalSeleccionadas} unidades. Revisá permisos RLS en Supabase.`);
     } else {
-      loadAllData();
-      alert('Vehículo eliminado con éxito.');
+      alert(`✅ ${deletedIds.length} unidad(es) eliminada(s) con éxito.`);
     }
   }
 
@@ -370,25 +632,104 @@ export default function App() {
     if (!masiveFechaExt) return alert('Selecciona una fecha y hora válidas.');
     if (selectedVehicleIds.length === 0) return alert('No hay unidades seleccionadas.');
 
-    if (!confirm(`¿Estás seguro de extender la reserva para las ${selectedVehicleIds.length} unidades seleccionadas?`)) return;
+    const reservasActivasSeleccionadas = selectedVehicleIds
+      .map(carId => reservations.find(r => r.vehicle_id === carId && ['activa', 'revision_pago', 'extendida'].includes(r.estado) && new Date(r.fecha_limite) > currentTime))
+      .filter(Boolean);
+
+    if (reservasActivasSeleccionadas.length === 0) {
+      return alert('Ninguna de las unidades seleccionadas tiene una reserva activa para extender.');
+    }
+
+    if (!confirm(`¿Estás seguro de extender la reserva para ${reservasActivasSeleccionadas.length} unidad(es) reservada(s)?`)) return;
 
     const nuevaFechaISO = new Date(masiveFechaExt).toISOString();
+    let extendidas = 0;
 
-    for (const carId of selectedVehicleIds) {
-      const activeRes = reservations.find(r => r.vehicle_id === carId && ['activa', 'revision_pago', 'extendida'].includes(r.estado));
-      if (activeRes) {
-        await supabase.from('reservations').update({ 
-          fecha_limite: nuevaFechaISO, 
-          estado: 'extendida' 
-        }).eq('id', activeRes.id);
-      }
+    for (const activeRes of reservasActivasSeleccionadas) {
+      const { error } = await supabase.from('reservations').update({ 
+        fecha_limite: nuevaFechaISO, 
+        estado: 'extendida' 
+      }).eq('id', activeRes.id);
+
+      if (!error) extendidas++;
     }
 
     setShowMasiveExtendModal(false);
     setMasiveFechaExt('');
     setSelectedVehicleIds([]);
-    loadAllData();
-    alert('¡Reservas extendidas exitosamente de forma masiva!');
+    await loadAllData();
+    alert(`✅ Se extendieron ${extendidas} reserva(s) exitosamente.`);
+  }
+
+  async function handleMasiveReserve(e) {
+    e.preventDefault();
+    if (selectedVehicleIds.length === 0) return alert('No hay unidades seleccionadas.');
+
+    const limite = new Date(Date.now() + masiveHorasReserva * 3600000).toISOString();
+    let reservadas = 0;
+    let omitidas = 0;
+
+    for (const carId of selectedVehicleIds) {
+      const car = vehicles.find(v => v.id === carId);
+      if (!car || car.estado === 'vendido' || !car.publicado_para_venta) {
+        omitidas++;
+        continue;
+      }
+
+      const yaReservada = reservations.some(r =>
+        r.vehicle_id === carId &&
+        ['activa', 'revision_pago', 'extendida'].includes(r.estado) &&
+        new Date(r.fecha_limite) > currentTime
+      );
+      if (yaReservada) {
+        omitidas++;
+        continue;
+      }
+
+      const ultimaReservaCaida = reservations.find(
+        r => r.vehicle_id === carId &&
+             r.vendedor_id === profile.id &&
+             ['vencida', 'cancelada', 'cancelada_por_admin'].includes(r.estado)
+      );
+      if (ultimaReservaCaida) {
+        const fechaCaida = new Date(ultimaReservaCaida.fecha_limite || ultimaReservaCaida.fecha_inicio);
+        if (currentTime - fechaCaida < 24 * 3600 * 1000) {
+          omitidas++;
+          continue;
+        }
+      }
+
+      const { error } = await supabase.from('reservations').insert([{
+        vehicle_id: carId,
+        vendedor_id: profile.id,
+        cliente_nombre: masiveClienteNombre,
+        cliente_doc: masiveClienteDoc,
+        fecha_limite: limite,
+        estado: 'activa'
+      }]);
+
+      if (!error) {
+        await supabase.from('vehicles').update({ estado: 'reservado' }).eq('id', carId);
+        await sincronizarConGoogleSheets(car.ref_no, 'reservado', masiveClienteNombre, profile.nombre);
+        reservadas++;
+      } else {
+        omitidas++;
+      }
+    }
+
+    setShowMasiveReserveModal(false);
+    setMasiveClienteNombre('');
+    setMasiveClienteDoc('');
+    setSelectedVehicleIds([]);
+    await loadAllData();
+
+    if (reservadas === 0) {
+      alert('No se pudo reservar ninguna de las unidades seleccionadas (verificá que estén disponibles y habilitadas para venta).');
+    } else if (omitidas > 0) {
+      alert(`✅ Se reservaron ${reservadas} unidad(es). (${omitidas} omitida(s) por estar ya reservadas, no habilitadas o penalizadas).`);
+    } else {
+      alert(`✅ ¡${reservadas} unidad(es) reservada(s) con éxito!`);
+    }
   }
 
   function toggleSelectVehicle(carId) {
@@ -525,7 +866,6 @@ export default function App() {
     loadAllData();
   }
 
-  // 💡 FUNCIÓN CORREGIDA USANDO 'cancelada' (Compatible con el Enum de Supabase)
   async function handleCancelMyReservation(reservationId, carId) {
     if (!confirm('¿Estás seguro de anular esta reserva? El vehículo volverá a estar disponible para los demás vendedores.')) return;
 
@@ -623,6 +963,54 @@ export default function App() {
     return `⏱ ${diffDays} día(s) en stock`;
   }
 
+  function formatearFechaHoraPy(fechaIso) {
+    if (!fechaIso) return 'Sin registro';
+    try {
+      return new Date(fechaIso).toLocaleString('es-PY', {
+        timeZone: 'America/Asuncion',
+        day: '2-digit',
+        month: '2-digit',
+        year: 'numeric',
+        hour: '2-digit',
+        minute: '2-digit',
+        second: '2-digit'
+      });
+    } catch {
+      return new Date(fechaIso).toLocaleString();
+    }
+  }
+
+  function usuarioEstaEnLinea(userProfile) {
+    if (!userProfile) return false;
+    if (userProfile.id === session?.user?.id) return true;
+    if (userProfile.is_online === false) return false;
+    if (!userProfile.last_seen_at) return false;
+    const diffMs = currentTime.getTime() - new Date(userProfile.last_seen_at).getTime();
+    return diffMs <= 75 * 1000; // Activo en los últimos 75 segundos
+  }
+
+  const perfilesFiltradosPresencia = allProfiles.filter(u => {
+    const matchUser = filtroLogUsuario === '' || u.id === filtroLogUsuario;
+    const texto = filtroLogTexto.trim().toLowerCase();
+    const matchTexto =
+      texto === '' ||
+      (u.nombre && u.nombre.toLowerCase().includes(texto)) ||
+      (u.email && u.email.toLowerCase().includes(texto)) ||
+      (u.rol && u.rol.toLowerCase().includes(texto));
+    return matchUser && matchTexto;
+  });
+
+  const logsFiltrados = loginLogs.filter(log => {
+    const matchUser = filtroLogUsuario === '' || log.user_id === filtroLogUsuario;
+    const texto = filtroLogTexto.trim().toLowerCase();
+    const matchTexto =
+      texto === '' ||
+      (log.user_name && log.user_name.toLowerCase().includes(texto)) ||
+      (log.email && log.email.toLowerCase().includes(texto)) ||
+      (log.rol && log.rol.toLowerCase().includes(texto));
+    return matchUser && matchTexto;
+  });
+
   if (loading) return <div style={{ padding: 40, textAlign: 'center', fontFamily: 'sans-serif' }}>Cargando sistema...</div>;
 
   if (!session || !profile) {
@@ -641,21 +1029,275 @@ export default function App() {
   }
 
   const userRoleText = getDisplayRole(profile.rol, profile.email);
-  const esVendedor = profile.rol === 'vendedor';
   const esStockManagerOAdmin = profile.rol === 'stock_manager' || profile.rol === 'admin';
   const esAdmin = profile.rol === 'admin';
 
   return (
     <div style={{ minHeight: '100vh', background: '#f8fafc', fontFamily: 'sans-serif', color: '#0f172a' }}>
-      <header style={{ background: '#0f172a', color: '#fff', padding: '14px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+      <header style={{ background: '#0f172a', color: '#fff', padding: '14px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
         <strong>🚗 GS Import Export — Reservas</strong>
-        <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+          {esAdmin && (
+            <button
+              type="button"
+              onClick={() => {
+                const next = !mostrarLogsLogin;
+                setMostrarLogsLogin(next);
+                if (next) loadAllData(true);
+              }}
+              style={{
+                background: mostrarLogsLogin ? '#2563eb' : '#1e293b',
+                color: '#fff',
+                border: '1px solid #475569',
+                padding: '6px 12px',
+                borderRadius: 6,
+                cursor: 'pointer',
+                fontSize: 13,
+                fontWeight: 600
+              }}
+            >
+              🕒 Conexiones y Logins ({loginLogs.length})
+            </button>
+          )}
           <span style={{ fontSize: 13, background: '#1e293b', padding: '6px 12px', borderRadius: 20 }}>👤 {profile.nombre} ({userRoleText.toUpperCase()})</span>
-          <button onClick={() => supabase.auth.signOut()} style={{ background: '#ef4444', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: 6, cursor: 'pointer' }}>Salir</button>
+          <button onClick={handleLogout} style={{ background: '#ef4444', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: 6, cursor: 'pointer' }}>Salir</button>
         </div>
       </header>
 
       <div style={{ maxWidth: 1100, margin: '24px auto', padding: '0 16px' }}>
+        {esAdmin && mostrarLogsLogin && (
+          <div style={{ background: '#fff', padding: 18, borderRadius: 10, marginBottom: 24, border: '1px solid #cbd5e1', boxShadow: '0 2px 6px rgba(15,23,42,0.05)' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
+              <div>
+                <h3 style={{ margin: 0 }}>🕒 Estado de Conexión e Historial de Inicios de Sesión (Solo Admins)</h3>
+                <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
+                  Horario de Paraguay (America/Asuncion) — Estado actual + historial de logins
+                </div>
+              </div>
+              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                <input
+                  type="text"
+                  placeholder="Buscar por nombre o correo..."
+                  value={filtroLogTexto}
+                  onChange={e => setFiltroLogTexto(e.target.value)}
+                  style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
+                />
+                <select
+                  value={filtroLogUsuario}
+                  onChange={e => setFiltroLogUsuario(e.target.value)}
+                  style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13, background: '#fff' }}
+                >
+                  <option value="">Todos los usuarios</option>
+                  {allProfiles.map(u => (
+                    <option key={u.id} value={u.id}>{u.nombre || u.email}</option>
+                  ))}
+                </select>
+                <button
+                  type="button"
+                  onClick={() => loadAllData(true)}
+                  style={{ padding: '6px 10px', borderRadius: 6, border: 'none', background: '#0f172a', color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+                >
+                  ↻ Actualizar
+                </button>
+              </div>
+            </div>
+
+            {errorLogsMsg && (
+              <div style={{ background: '#fee2e2', color: '#991b1b', padding: 10, borderRadius: 8, marginBottom: 12, fontSize: 12, fontWeight: 600 }}>
+                ⚠️ {errorLogsMsg}
+              </div>
+            )}
+
+            {/* Resumen de estado actual (En línea / Última conexión) por usuario */}
+            <div style={{ marginBottom: 18 }}>
+              <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 8 }}>
+                Estado Actual y Última Conexión por Usuario:
+              </div>
+              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: 10 }}>
+                {perfilesFiltradosPresencia.map(u => {
+                  const enLinea = usuarioEstaEnLinea(u);
+                  return (
+                    <div
+                      key={u.id}
+                      style={{
+                        padding: '10px 12px',
+                        borderRadius: 8,
+                        border: enLinea ? '1px solid #86efac' : '1px solid #e2e8f0',
+                        background: enLinea ? '#f0fdf4' : '#f8fafc',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        gap: 4
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <strong style={{ fontSize: 13 }}>{u.nombre || u.email || 'Usuario'}</strong>
+                        <span
+                          style={{
+                            fontSize: 11,
+                            fontWeight: 700,
+                            padding: '2px 8px',
+                            borderRadius: 12,
+                            background: enLinea ? '#16a34a' : '#e2e8f0',
+                            color: enLinea ? '#fff' : '#475569'
+                          }}
+                        >
+                          {enLinea ? '🟢 En línea' : '⚫ Desconectado'}
+                        </span>
+                      </div>
+                      <div style={{ fontSize: 11, color: '#475569' }}>
+                        Rol: <strong>{getDisplayRole(u.rol, u.email)}</strong>
+                      </div>
+                      <div style={{ fontSize: 11, color: '#0f172a' }}>
+                        Última conexión: <strong>{enLinea ? 'En línea ahora' : formatearFechaHoraPy(u.last_seen_at)}</strong>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+
+            {/* Historial detallado de inicios de sesión */}
+            <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+              Registro de Inicios de Sesión ({logsFiltrados.length}):
+            </div>
+            <div style={{ overflowX: 'auto', maxHeight: 280, overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: 8 }}>
+              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                <thead style={{ background: '#f1f5f9', position: 'sticky', top: 0 }}>
+                  <tr>
+                    <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Usuario</th>
+                    <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Estado Actual</th>
+                    <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Rol</th>
+                    <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Fecha y Hora de Login</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  {logsFiltrados.length === 0 ? (
+                    <tr>
+                      <td colSpan={4} style={{ padding: 16, textAlign: 'center', color: '#64748b' }}>
+                        No hay inicios de sesión registrados con este filtro.
+                      </td>
+                    </tr>
+                  ) : (
+                    logsFiltrados.map(log => {
+                      const perfilLog = allProfiles.find(p => p.id === log.user_id);
+                      const enLinea = usuarioEstaEnLinea(perfilLog);
+                      return (
+                        <tr key={log.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                          <td style={{ padding: '9px 12px' }}>
+                            <div style={{ fontWeight: 700 }}>{log.user_name || 'N/D'}</div>
+                            <div style={{ fontSize: 11, color: '#64748b' }}>{log.email || 'N/D'}</div>
+                          </td>
+                          <td style={{ padding: '9px 12px' }}>
+                            <span
+                              style={{
+                                fontSize: 11,
+                                fontWeight: 700,
+                                padding: '2px 8px',
+                                borderRadius: 12,
+                                background: enLinea ? '#dcfce7' : '#f1f5f9',
+                                color: enLinea ? '#15803d' : '#475569'
+                              }}
+                            >
+                              {enLinea ? '🟢 En línea' : '⚫ Desconectado'}
+                            </span>
+                          </td>
+                          <td style={{ padding: '9px 12px' }}>
+                            <span style={{ background: '#eff6ff', color: '#1d4ed8', padding: '2px 8px', borderRadius: 12, fontSize: 11, fontWeight: 700 }}>
+                              {getDisplayRole(log.rol, log.email)}
+                            </span>
+                          </td>
+                          <td style={{ padding: '9px 12px', color: '#0f172a', fontWeight: 600 }}>
+                            {formatearFechaHoraPy(log.logged_in_at)}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </div>
+        )}
+
+        {esAdmin && (
+          <div style={{ background: '#fff', padding: 18, borderRadius: 10, marginBottom: 24, border: '1px solid #e2e8f0' }}>
+            <h3 style={{ marginTop: 0, marginBottom: 12 }}>👥 Gestión de Roles del Equipo</h3>
+            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
+              {allProfiles.map(u => {
+                const esEzequiel = u.nombre && u.nombre.toLowerCase().includes('ezequiel');
+                const estaActualizando = updatingRoleUserId === u.id;
+                const esUsuarioActual = u.id === profile.id;
+
+                return (
+                  <div
+                    key={u.id}
+                    style={{
+                      display: 'flex',
+                      justifyContent: 'space-between',
+                      alignItems: 'center',
+                      padding: '10px 12px',
+                      background: esEzequiel ? '#eff6ff' : '#f8fafc',
+                      borderRadius: 8,
+                      border: esEzequiel ? '1px solid #93c5fd' : '1px solid #cbd5e1',
+                      gap: 8
+                    }}
+                  >
+                    <div style={{ fontSize: 13, minWidth: 0 }}>
+                      <div style={{ fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                        {u.nombre || 'Sin nombre'}
+                      </div>
+                      <div style={{ fontSize: 11, color: '#64748b' }}>
+                        Actual: <strong>{getDisplayRole(u.rol, u.email)}</strong>
+                      </div>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                      {esEzequiel && u.rol !== 'admin' && (
+                        <button
+                          type="button"
+                          disabled={estaActualizando}
+                          onClick={() => handleChangeUserRole(u, 'admin')}
+                          style={{
+                            padding: '6px 8px',
+                            borderRadius: 6,
+                            border: 'none',
+                            background: '#2563eb',
+                            color: '#fff',
+                            fontSize: 11,
+                            fontWeight: 700,
+                            cursor: estaActualizando ? 'not-allowed' : 'pointer'
+                          }}
+                        >
+                          Hacer Admin
+                        </button>
+                      )}
+
+                      <select
+                        value={u.rol || 'vendedor'}
+                        disabled={esUsuarioActual || estaActualizando}
+                        onChange={e => handleChangeUserRole(u, e.target.value)}
+                        style={{
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          border: '1px solid #94a3b8',
+                          fontSize: 12,
+                          fontWeight: 600,
+                          cursor: esUsuarioActual || estaActualizando ? 'not-allowed' : 'pointer',
+                          background: '#fff'
+                        }}
+                      >
+                        <option value="vendedor">Vendedor</option>
+                        <option value="stock_manager">Gestor de Stock</option>
+                        <option value="admin">Administrador/a</option>
+                      </select>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         {esStockManagerOAdmin && (
           <div style={{ background: '#fff', padding: 18, borderRadius: 10, marginBottom: 24, border: '1px solid #e2e8f0' }}>
             <h3 style={{ marginTop: 0 }}>📦 Cargar Vehículo a Stock Interno</h3>
@@ -782,14 +1424,34 @@ export default function App() {
                 {selectedVehicleIds.length} seleccionados
               </span>
 
-              {esAdmin && selectedVehicleIds.length > 0 && (
+              {selectedVehicleIds.length > 0 && profile.rol !== 'stock_manager' && vistaActual !== 'vendidos' && (
                 <button 
                   type="button"
-                  onClick={() => setShowMasiveExtendModal(true)}
-                  style={{ background: '#d97706', color: '#fff', border: 'none', padding: '8px 12px', borderRadius: 6, cursor: 'pointer', fontWeight: 600, fontSize: 12 }}
+                  onClick={() => setShowMasiveReserveModal(true)}
+                  style={{ background: '#2563eb', color: '#fff', border: 'none', padding: '8px 12px', borderRadius: 6, cursor: 'pointer', fontWeight: 600, fontSize: 12 }}
                 >
-                  📅 Extender Seleccionadas ({selectedVehicleIds.length})
+                  📌 Reservar Seleccionadas ({selectedVehicleIds.length})
                 </button>
+              )}
+
+              {esAdmin && selectedVehicleIds.length > 0 && (
+                <>
+                  <button 
+                    type="button"
+                    onClick={() => setShowMasiveExtendModal(true)}
+                    style={{ background: '#d97706', color: '#fff', border: 'none', padding: '8px 12px', borderRadius: 6, cursor: 'pointer', fontWeight: 600, fontSize: 12 }}
+                  >
+                    📅 Extender Seleccionadas ({selectedVehicleIds.length})
+                  </button>
+
+                  <button 
+                    type="button"
+                    onClick={handleMasiveDelete}
+                    style={{ background: '#dc2626', color: '#fff', border: 'none', padding: '8px 12px', borderRadius: 6, cursor: 'pointer', fontWeight: 600, fontSize: 12 }}
+                  >
+                    🗑 Eliminar Seleccionadas ({selectedVehicleIds.length})
+                  </button>
+                </>
               )}
 
               <button 
@@ -1051,6 +1713,28 @@ export default function App() {
             );
           })}
         </div>
+
+        {showMasiveReserveModal && (
+          <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 16 }}>
+            <form onSubmit={handleMasiveReserve} style={{ background: '#fff', padding: 24, borderRadius: 12, width: '100%', maxWidth: 400 }}>
+              <h3 style={{ marginTop: 0, marginBottom: 8 }}>📌 Reserva Masiva de Unidades</h3>
+              <p style={{ fontSize: 13, color: '#64748b', marginBottom: 14 }}>
+                Se reservarán las unidades disponibles entre las <strong>{selectedVehicleIds.length}</strong> seleccionadas.
+              </p>
+              <input placeholder="Nombre del Cliente" value={masiveClienteNombre} onChange={e => setMasiveClienteNombre(e.target.value)} required style={{ width: '100%', padding: 8, marginBottom: 8, boxSizing: 'border-box' }} />
+              <input placeholder="CI / RUC del Cliente" value={masiveClienteDoc} onChange={e => setMasiveClienteDoc(e.target.value)} required style={{ width: '100%', padding: 8, marginBottom: 8, boxSizing: 'border-box' }} />
+              <select value={masiveHorasReserva} onChange={e => setMasiveHorasReserva(Number(e.target.value))} style={{ width: '100%', padding: 8, marginBottom: 14, boxSizing: 'border-box' }}>
+                <option value={24}>24 Horas de Reserva</option>
+                <option value={48}>48 Horas de Reserva</option>
+                <option value={72}>72 Horas de Reserva</option>
+              </select>
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" onClick={() => setShowMasiveReserveModal(false)} style={{ flex: 1, padding: 10, cursor: 'pointer', background: '#64748b', color: '#fff', border: 'none', borderRadius: 6 }}>Cancelar</button>
+                <button type="submit" style={{ flex: 1, padding: 10, background: '#2563eb', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontWeight: 600 }}>Confirmar Reserva</button>
+              </div>
+            </form>
+          </div>
+        )}
 
         {showMasiveExtendModal && (
           <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 16 }}>
