@@ -7,6 +7,167 @@ const SUPER_ADMIN_EMAIL = 'pgerardo92@gmail.com';
 
 const supabase = createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 
+function MultiSelectFilterDropdown({
+  label,
+  emptyText,
+  options,
+  selectedValues,
+  onChange,
+  isOpen,
+  onToggleOpen
+}) {
+  const containerRef = useRef(null);
+
+  useEffect(() => {
+    if (!isOpen) return;
+    function handleClickOutside(e) {
+      if (containerRef.current && !containerRef.current.contains(e.target)) {
+        onToggleOpen(false);
+      }
+    }
+    document.addEventListener('mousedown', handleClickOutside);
+    return () => document.removeEventListener('mousedown', handleClickOutside);
+  }, [isOpen, onToggleOpen]);
+
+  const toggleOption = (val) => {
+    const strVal = String(val);
+    if (selectedValues.includes(strVal)) {
+      onChange(selectedValues.filter(v => v !== strVal));
+    } else {
+      onChange([...selectedValues, strVal]);
+    }
+  };
+
+  const resumenTexto =
+    selectedValues.length === 0
+      ? emptyText
+      : selectedValues.length <= 2
+      ? `${selectedValues.join(', ')} (${selectedValues.length})`
+      : `${selectedValues.length} ${label.toLowerCase()} seleccionadas`;
+
+  return (
+    <div ref={containerRef} style={{ position: 'relative', minWidth: 0 }}>
+      <button
+        type="button"
+        onClick={() => onToggleOpen(!isOpen)}
+        style={{
+          width: '100%',
+          padding: '8px 10px',
+          borderRadius: 6,
+          border: selectedValues.length > 0 ? '1px solid #3b82f6' : '1px solid #475569',
+          background: '#0f172a',
+          color: selectedValues.length > 0 ? '#fff' : '#94a3b8',
+          cursor: 'pointer',
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 6,
+          fontSize: 13,
+          textAlign: 'left',
+          boxSizing: 'border-box'
+        }}
+      >
+        <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+          {resumenTexto}
+        </span>
+        <span style={{ fontSize: 10, flexShrink: 0, color: '#cbd5e1' }}>
+          {isOpen ? '▲' : '▼'}
+        </span>
+      </button>
+
+      {isOpen && (
+        <div
+          style={{
+            position: 'absolute',
+            top: 'calc(100% + 4px)',
+            left: 0,
+            right: 0,
+            minWidth: 190,
+            maxHeight: 230,
+            overflowY: 'auto',
+            background: '#0f172a',
+            border: '1px solid #475569',
+            borderRadius: 8,
+            padding: 6,
+            zIndex: 60,
+            boxShadow: '0 10px 25px rgba(0,0,0,0.45)'
+          }}
+        >
+          <div
+            style={{
+              display: 'flex',
+              justifyContent: 'space-between',
+              alignItems: 'center',
+              padding: '4px 6px 6px',
+              borderBottom: '1px solid #1e293b',
+              marginBottom: 4,
+              fontSize: 11,
+              color: '#94a3b8'
+            }}
+          >
+            <span>{label}</span>
+            {selectedValues.length > 0 && (
+              <button
+                type="button"
+                onClick={() => onChange([])}
+                style={{
+                  background: 'transparent',
+                  border: 'none',
+                  color: '#60a5fa',
+                  cursor: 'pointer',
+                  fontSize: 11,
+                  fontWeight: 700,
+                  padding: 0
+                }}
+              >
+                Limpiar
+              </button>
+            )}
+          </div>
+
+          {options.length === 0 ? (
+            <div style={{ padding: 8, fontSize: 12, color: '#64748b', textAlign: 'center' }}>
+              Sin opciones disponibles
+            </div>
+          ) : (
+            options.map(opt => {
+              const strOpt = String(opt);
+              const checked = selectedValues.includes(strOpt);
+              return (
+                <label
+                  key={strOpt}
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    padding: '6px 8px',
+                    borderRadius: 6,
+                    cursor: 'pointer',
+                    fontSize: 13,
+                    color: checked ? '#fff' : '#e2e8f0',
+                    background: checked ? '#1d4ed8' : 'transparent',
+                    userSelect: 'none'
+                  }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={checked}
+                    onChange={() => toggleOption(strOpt)}
+                    style={{ width: 15, height: 15, cursor: 'pointer', accentColor: '#2563eb' }}
+                  />
+                  <span style={{ whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                    {strOpt}
+                  </span>
+                </label>
+              );
+            })
+          )}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const [session, setSession] = useState(null);
   const [profile, setProfile] = useState(null);
@@ -22,9 +183,10 @@ export default function App() {
   const [allProfiles, setAllProfiles] = useState([]);
   const [updatingRoleUserId, setUpdatingRoleUserId] = useState(null);
 
-  // Historial de accesos / login_logs y presencia en línea (solo Gerardo)
+  // Historial de accesos / login_logs y presencia en línea (solo Gerardo, plegado por defecto)
   const [loginLogs, setLoginLogs] = useState([]);
-  const [mostrarLogsLogin, setMostrarLogsLogin] = useState(true);
+  const [expandirHistorialLogin, setExpandirHistorialLogin] = useState(false);
+  const [expandirRolesEquipo, setExpandirRolesEquipo] = useState(false);
   const [filtroLogUsuario, setFiltroLogUsuario] = useState('');
   const [filtroLogTexto, setFiltroLogTexto] = useState('');
   const [errorLogsMsg, setErrorLogsMsg] = useState('');
@@ -50,13 +212,15 @@ export default function App() {
   const [masiveHorasReserva, setMasiveHorasReserva] = useState(48);
 
   const [filters, setFilters] = useState({
-    marca: '',
-    modelo: '',
-    anio: '',
+    marcas: [],
+    modelos: [],
+    anios: [],
     chasis: '',
     refNo: '',
     vendedorId: ''
   });
+
+  const [openDropdown, setOpenDropdown] = useState(null);
 
   const [selectedCar, setSelectedCar] = useState(null);
   const [selectedCarDetail, setSelectedCarDetail] = useState(null);
@@ -76,6 +240,32 @@ export default function App() {
   const esSuperAdminGerardo =
     (session?.user?.email && session.user.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase()) ||
     (profile?.email && profile.email.toLowerCase() === SUPER_ADMIN_EMAIL.toLowerCase());
+
+  const opcionesMarca = Array.from(
+    new Set(vehicles.map(v => (v.marca || '').trim()).filter(Boolean))
+  ).sort((a, b) => a.localeCompare(b));
+
+  const opcionesModelo = Array.from(
+    new Set(
+      vehicles
+        .filter(v => {
+          if (filters.marcas.length === 0) return true;
+          const m = (v.marca || '').trim().toLowerCase();
+          return filters.marcas.some(sel => sel.toLowerCase() === m);
+        })
+        .map(v => (v.modelo || '').trim())
+        .filter(Boolean)
+    )
+  ).sort((a, b) => a.localeCompare(b));
+
+  const opcionesAnio = Array.from(
+    new Set(
+      vehicles
+        .map(v => v.anio)
+        .filter(a => a !== null && a !== undefined && String(a).trim() !== '')
+        .map(a => String(a).trim())
+    )
+  ).sort((a, b) => Number(b) - Number(a));
 
   async function sincronizarConGoogleSheets(refNo, estado, clienteNombre, vendedorNombre) {
     if (!refNo) return;
@@ -211,7 +401,6 @@ export default function App() {
     };
   }, []);
 
-  // Latido de presencia cada 20s mientras la sesión esté activa
   useEffect(() => {
     if (!session?.user?.id) return;
     actualizarPresencia(session.user.id, true);
@@ -233,7 +422,6 @@ export default function App() {
     };
   }, [session?.user?.id]);
 
-  // Suscripción Realtime exclusiva para Gerardo: refresca presencia y logins
   useEffect(() => {
     if (!session || !esSuperAdminGerardo) return;
 
@@ -400,6 +588,10 @@ export default function App() {
   }
 
   function aplicarFiltrosLocales(listaVehiculos, listaReservas, vista, currentFilters, currentOrden) {
+    const marcasSel = (currentFilters.marcas || []).map(m => m.trim().toLowerCase());
+    const modelosSel = (currentFilters.modelos || []).map(m => m.trim().toLowerCase());
+    const aniosSel = (currentFilters.anios || []).map(a => String(a).trim());
+
     let resultado = listaVehiculos.filter(car => {
       const activeRes = listaReservas.find(r => {
         if (r.vehicle_id !== car.id) return false;
@@ -413,10 +605,21 @@ export default function App() {
       if (vista === 'activos' && estaReservado) return false;
       if (vista === 'reservados' && !estaReservado) return false;
 
-      const matchMarca = currentFilters.marca === '' || (car.marca && car.marca.toLowerCase().includes(currentFilters.marca.toLowerCase()));
-      const matchModelo = currentFilters.modelo === '' || (car.modelo && car.modelo.toLowerCase().includes(currentFilters.modelo.toLowerCase()));
-      const matchAnio = currentFilters.anio === '' || String(car.anio).includes(currentFilters.anio);
-      const matchChasis = currentFilters.chasis === '' || (car.vin_chasis && car.vin_chasis.toLowerCase().includes(currentFilters.chasis.toLowerCase()));
+      const matchMarca =
+        marcasSel.length === 0 ||
+        (car.marca && marcasSel.includes(car.marca.trim().toLowerCase()));
+
+      const matchModelo =
+        modelosSel.length === 0 ||
+        (car.modelo && modelosSel.includes(car.modelo.trim().toLowerCase()));
+
+      const matchAnio =
+        aniosSel.length === 0 ||
+        (car.anio !== null && car.anio !== undefined && aniosSel.includes(String(car.anio).trim()));
+
+      const matchChasis =
+        currentFilters.chasis === '' ||
+        (car.vin_chasis && car.vin_chasis.toLowerCase().includes(currentFilters.chasis.toLowerCase()));
       
       let matchRef = true;
       if (currentFilters.refNo && currentFilters.refNo.trim() !== '') {
@@ -758,12 +961,14 @@ export default function App() {
 
   function handleSearchFilters(e) {
     if (e) e.preventDefault();
+    setOpenDropdown(null);
     aplicarFiltrosLocales(vehicles, reservations, vistaActual, filters, orden);
   }
 
   function handleResetFilters() {
-    const emptyFilters = { marca: '', modelo: '', anio: '', chasis: '', refNo: '', vendedorId: '' };
+    const emptyFilters = { marcas: [], modelos: [], anios: [], chasis: '', refNo: '', vendedorId: '' };
     setFilters(emptyFilters);
+    setOpenDropdown(null);
     aplicarFiltrosLocales(vehicles, reservations, vistaActual, emptyFilters, orden);
   }
 
@@ -1019,6 +1224,8 @@ export default function App() {
     return matchUser && matchTexto;
   });
 
+  const cantidadEnLinea = allProfiles.filter(u => usuarioEstaEnLinea(u)).length;
+
   if (loading) return <div style={{ padding: 40, textAlign: 'center', fontFamily: 'sans-serif' }}>Cargando sistema...</div>;
 
   if (!session || !profile) {
@@ -1045,264 +1252,312 @@ export default function App() {
       <header style={{ background: '#0f172a', color: '#fff', padding: '14px 24px', display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10 }}>
         <strong>🚗 GS Import Export — Reservas</strong>
         <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-          {esSuperAdminGerardo && (
-            <button
-              type="button"
-              onClick={() => {
-                const next = !mostrarLogsLogin;
-                setMostrarLogsLogin(next);
-                if (next) loadAllData(true);
-              }}
-              style={{
-                background: mostrarLogsLogin ? '#2563eb' : '#1e293b',
-                color: '#fff',
-                border: '1px solid #475569',
-                padding: '6px 12px',
-                borderRadius: 6,
-                cursor: 'pointer',
-                fontSize: 13,
-                fontWeight: 600
-              }}
-            >
-              🕒 Conexiones y Logins ({loginLogs.length})
-            </button>
-          )}
           <span style={{ fontSize: 13, background: '#1e293b', padding: '6px 12px', borderRadius: 20 }}>👤 {profile.nombre} ({userRoleText.toUpperCase()})</span>
           <button onClick={handleLogout} style={{ background: '#ef4444', color: '#fff', border: 'none', padding: '6px 12px', borderRadius: 6, cursor: 'pointer' }}>Salir</button>
         </div>
       </header>
 
       <div style={{ maxWidth: 1100, margin: '24px auto', padding: '0 16px' }}>
-        {esSuperAdminGerardo && mostrarLogsLogin && (
-          <div style={{ background: '#fff', padding: 18, borderRadius: 10, marginBottom: 24, border: '1px solid #cbd5e1', boxShadow: '0 2px 6px rgba(15,23,42,0.05)' }}>
-            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 14, flexWrap: 'wrap', gap: 10 }}>
+        {esSuperAdminGerardo && (
+          <div style={{ background: '#fff', padding: 16, borderRadius: 10, marginBottom: 16, border: '1px solid #cbd5e1', boxShadow: '0 2px 6px rgba(15,23,42,0.04)' }}>
+            <button
+              type="button"
+              onClick={() => {
+                const next = !expandirHistorialLogin;
+                setExpandirHistorialLogin(next);
+                if (next) loadAllData(true);
+              }}
+              style={{
+                width: '100%',
+                background: 'transparent',
+                border: 'none',
+                padding: 0,
+                cursor: 'pointer',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 10,
+                textAlign: 'left',
+                color: '#0f172a'
+              }}
+            >
               <div>
-                <h3 style={{ margin: 0 }}>🕒 Estado de Conexión e Historial de Inicios de Sesión (Solo Gerardo)</h3>
+                <div style={{ fontSize: 16, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <span>🕒 Estado de Conexión e Historial de Inicios de Sesión</span>
+                  <span style={{ fontSize: 11, background: '#dcfce7', color: '#15803d', padding: '2px 8px', borderRadius: 12, fontWeight: 700 }}>
+                    🟢 {cantidadEnLinea} en línea
+                  </span>
+                  <span style={{ fontSize: 11, background: '#eff6ff', color: '#1d4ed8', padding: '2px 8px', borderRadius: 12, fontWeight: 700 }}>
+                    {loginLogs.length} logins
+                  </span>
+                </div>
                 <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
-                  Horario de Paraguay (America/Asuncion) — Estado actual + historial de logins
+                  Clic para {expandirHistorialLogin ? 'ocultar' : 'expandir'} presencia y registro de accesos (America/Asuncion)
                 </div>
               </div>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                <input
-                  type="text"
-                  placeholder="Buscar por nombre o correo..."
-                  value={filtroLogTexto}
-                  onChange={e => setFiltroLogTexto(e.target.value)}
-                  style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
-                />
-                <select
-                  value={filtroLogUsuario}
-                  onChange={e => setFiltroLogUsuario(e.target.value)}
-                  style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13, background: '#fff' }}
-                >
-                  <option value="">Todos los usuarios</option>
-                  {allProfiles.map(u => (
-                    <option key={u.id} value={u.id}>{u.nombre || u.email}</option>
-                  ))}
-                </select>
-                <button
-                  type="button"
-                  onClick={() => loadAllData(true)}
-                  style={{ padding: '6px 10px', borderRadius: 6, border: 'none', background: '#0f172a', color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
-                >
-                  ↻ Actualizar
-                </button>
-              </div>
-            </div>
+              <span style={{ fontSize: 14, fontWeight: 700, color: '#475569' }}>
+                {expandirHistorialLogin ? '▲ Ocultar' : '▼ Expandir'}
+              </span>
+            </button>
 
-            {errorLogsMsg && (
-              <div style={{ background: '#fee2e2', color: '#991b1b', padding: 10, borderRadius: 8, marginBottom: 12, fontSize: 12, fontWeight: 600 }}>
-                ⚠️ {errorLogsMsg}
-              </div>
-            )}
+            {expandirHistorialLogin && (
+              <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid #e2e8f0' }}>
+                <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap', marginBottom: 14 }}>
+                  <input
+                    type="text"
+                    placeholder="Buscar por nombre o correo..."
+                    value={filtroLogTexto}
+                    onChange={e => setFiltroLogTexto(e.target.value)}
+                    style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}
+                  />
+                  <select
+                    value={filtroLogUsuario}
+                    onChange={e => setFiltroLogUsuario(e.target.value)}
+                    style={{ padding: '6px 10px', borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13, background: '#fff' }}
+                  >
+                    <option value="">Todos los usuarios</option>
+                    {allProfiles.map(u => (
+                      <option key={u.id} value={u.id}>{u.nombre || u.email}</option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => loadAllData(true)}
+                    style={{ padding: '6px 10px', borderRadius: 6, border: 'none', background: '#0f172a', color: '#fff', fontSize: 12, fontWeight: 600, cursor: 'pointer' }}
+                  >
+                    ↻ Actualizar
+                  </button>
+                </div>
 
-            {/* Resumen de estado actual (En línea / Última conexión) por usuario */}
-            <div style={{ marginBottom: 18 }}>
-              <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 8 }}>
-                Estado Actual y Última Conexión por Usuario:
-              </div>
-              <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: 10 }}>
-                {perfilesFiltradosPresencia.map(u => {
-                  const enLinea = usuarioEstaEnLinea(u);
-                  return (
-                    <div
-                      key={u.id}
-                      style={{
-                        padding: '10px 12px',
-                        borderRadius: 8,
-                        border: enLinea ? '1px solid #86efac' : '1px solid #e2e8f0',
-                        background: enLinea ? '#f0fdf4' : '#f8fafc',
-                        display: 'flex',
-                        flexDirection: 'column',
-                        gap: 4
-                      }}
-                    >
-                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                        <strong style={{ fontSize: 13 }}>{u.nombre || u.email || 'Usuario'}</strong>
-                        <span
+                {errorLogsMsg && (
+                  <div style={{ background: '#fee2e2', color: '#991b1b', padding: 10, borderRadius: 8, marginBottom: 12, fontSize: 12, fontWeight: 600 }}>
+                    ⚠️ {errorLogsMsg}
+                  </div>
+                )}
+
+                <div style={{ marginBottom: 18 }}>
+                  <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 8 }}>
+                    Estado Actual y Última Conexión por Usuario:
+                  </div>
+                  <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: 10 }}>
+                    {perfilesFiltradosPresencia.map(u => {
+                      const enLinea = usuarioEstaEnLinea(u);
+                      return (
+                        <div
+                          key={u.id}
                           style={{
-                            fontSize: 11,
-                            fontWeight: 700,
-                            padding: '2px 8px',
-                            borderRadius: 12,
-                            background: enLinea ? '#16a34a' : '#e2e8f0',
-                            color: enLinea ? '#fff' : '#475569'
+                            padding: '10px 12px',
+                            borderRadius: 8,
+                            border: enLinea ? '1px solid #86efac' : '1px solid #e2e8f0',
+                            background: enLinea ? '#f0fdf4' : '#f8fafc',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: 4
                           }}
                         >
-                          {enLinea ? '🟢 En línea' : '⚫ Desconectado'}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 11, color: '#475569' }}>
-                        Rol: <strong>{getDisplayRole(u.rol, u.email)}</strong>
-                      </div>
-                      <div style={{ fontSize: 11, color: '#0f172a' }}>
-                        Última conexión: <strong>{enLinea ? 'En línea ahora' : formatearFechaHoraPy(u.last_seen_at)}</strong>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-
-            {/* Historial detallado de inicios de sesión */}
-            <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
-              Registro de Inicios de Sesión ({logsFiltrados.length}):
-            </div>
-            <div style={{ overflowX: 'auto', maxHeight: 280, overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: 8 }}>
-              <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
-                <thead style={{ background: '#f1f5f9', position: 'sticky', top: 0 }}>
-                  <tr>
-                    <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Usuario</th>
-                    <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Estado Actual</th>
-                    <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Rol</th>
-                    <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Fecha y Hora de Login</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {logsFiltrados.length === 0 ? (
-                    <tr>
-                      <td colSpan={4} style={{ padding: 16, textAlign: 'center', color: '#64748b' }}>
-                        No hay inicios de sesión registrados con este filtro.
-                      </td>
-                    </tr>
-                  ) : (
-                    logsFiltrados.map(log => {
-                      const perfilLog = allProfiles.find(p => p.id === log.user_id);
-                      const enLinea = usuarioEstaEnLinea(perfilLog);
-                      return (
-                        <tr key={log.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
-                          <td style={{ padding: '9px 12px' }}>
-                            <div style={{ fontWeight: 700 }}>{log.user_name || 'N/D'}</div>
-                            <div style={{ fontSize: 11, color: '#64748b' }}>{log.email || 'N/D'}</div>
-                          </td>
-                          <td style={{ padding: '9px 12px' }}>
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                            <strong style={{ fontSize: 13 }}>{u.nombre || u.email || 'Usuario'}</strong>
                             <span
                               style={{
                                 fontSize: 11,
                                 fontWeight: 700,
                                 padding: '2px 8px',
                                 borderRadius: 12,
-                                background: enLinea ? '#dcfce7' : '#f1f5f9',
-                                color: enLinea ? '#15803d' : '#475569'
+                                background: enLinea ? '#16a34a' : '#e2e8f0',
+                                color: enLinea ? '#fff' : '#475569'
                               }}
                             >
                               {enLinea ? '🟢 En línea' : '⚫ Desconectado'}
                             </span>
-                          </td>
-                          <td style={{ padding: '9px 12px' }}>
-                            <span style={{ background: '#eff6ff', color: '#1d4ed8', padding: '2px 8px', borderRadius: 12, fontSize: 11, fontWeight: 700 }}>
-                              {getDisplayRole(log.rol, log.email)}
-                            </span>
-                          </td>
-                          <td style={{ padding: '9px 12px', color: '#0f172a', fontWeight: 600 }}>
-                            {formatearFechaHoraPy(log.logged_in_at)}
+                          </div>
+                          <div style={{ fontSize: 11, color: '#475569' }}>
+                            Rol: <strong>{getDisplayRole(u.rol, u.email)}</strong>
+                          </div>
+                          <div style={{ fontSize: 11, color: '#0f172a' }}>
+                            Última conexión: <strong>{enLinea ? 'En línea ahora' : formatearFechaHoraPy(u.last_seen_at)}</strong>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                <div style={{ fontSize: 12, fontWeight: 700, color: '#334155', marginBottom: 6 }}>
+                  Registro de Inicios de Sesión ({logsFiltrados.length}):
+                </div>
+                <div style={{ overflowX: 'auto', maxHeight: 280, overflowY: 'auto', border: '1px solid #e2e8f0', borderRadius: 8 }}>
+                  <table style={{ width: '100%', borderCollapse: 'collapse', fontSize: 13 }}>
+                    <thead style={{ background: '#f1f5f9', position: 'sticky', top: 0 }}>
+                      <tr>
+                        <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Usuario</th>
+                        <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Estado Actual</th>
+                        <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Rol</th>
+                        <th style={{ textAlign: 'left', padding: '10px 12px', borderBottom: '1px solid #cbd5e1' }}>Fecha y Hora de Login</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {logsFiltrados.length === 0 ? (
+                        <tr>
+                          <td colSpan={4} style={{ padding: 16, textAlign: 'center', color: '#64748b' }}>
+                            No hay inicios de sesión registrados con este filtro.
                           </td>
                         </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
-            </div>
+                      ) : (
+                        logsFiltrados.map(log => {
+                          const perfilLog = allProfiles.find(p => p.id === log.user_id);
+                          const enLinea = usuarioEstaEnLinea(perfilLog);
+                          return (
+                            <tr key={log.id} style={{ borderBottom: '1px solid #f1f5f9' }}>
+                              <td style={{ padding: '9px 12px' }}>
+                                <div style={{ fontWeight: 700 }}>{log.user_name || 'N/D'}</div>
+                                <div style={{ fontSize: 11, color: '#64748b' }}>{log.email || 'N/D'}</div>
+                              </td>
+                              <td style={{ padding: '9px 12px' }}>
+                                <span
+                                  style={{
+                                    fontSize: 11,
+                                    fontWeight: 700,
+                                    padding: '2px 8px',
+                                    borderRadius: 12,
+                                    background: enLinea ? '#dcfce7' : '#f1f5f9',
+                                    color: enLinea ? '#15803d' : '#475569'
+                                  }}
+                                >
+                                  {enLinea ? '🟢 En línea' : '⚫ Desconectado'}
+                                </span>
+                              </td>
+                              <td style={{ padding: '9px 12px' }}>
+                                <span style={{ background: '#eff6ff', color: '#1d4ed8', padding: '2px 8px', borderRadius: 12, fontSize: 11, fontWeight: 700 }}>
+                                  {getDisplayRole(log.rol, log.email)}
+                                </span>
+                              </td>
+                              <td style={{ padding: '9px 12px', color: '#0f172a', fontWeight: 600 }}>
+                                {formatearFechaHoraPy(log.logged_in_at)}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
         {esSuperAdminGerardo && (
-          <div style={{ background: '#fff', padding: 18, borderRadius: 10, marginBottom: 24, border: '1px solid #e2e8f0' }}>
-            <h3 style={{ marginTop: 0, marginBottom: 12 }}>👥 Gestión de Roles del Equipo (Solo Gerardo)</h3>
-            <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
-              {allProfiles.map(u => {
-                const esEzequiel = u.nombre && u.nombre.toLowerCase().includes('ezequiel');
-                const estaActualizando = updatingRoleUserId === u.id;
-                const esUsuarioActual = u.id === profile.id;
+          <div style={{ background: '#fff', padding: 16, borderRadius: 10, marginBottom: 24, border: '1px solid #e2e8f0', boxShadow: '0 2px 6px rgba(15,23,42,0.04)' }}>
+            <button
+              type="button"
+              onClick={() => setExpandirRolesEquipo(prev => !prev)}
+              style={{
+                width: '100%',
+                background: 'transparent',
+                border: 'none',
+                padding: 0,
+                cursor: 'pointer',
+                display: 'flex',
+                justifyContent: 'space-between',
+                alignItems: 'center',
+                gap: 10,
+                textAlign: 'left',
+                color: '#0f172a'
+              }}
+            >
+              <div>
+                <div style={{ fontSize: 16, fontWeight: 700, display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span>👥 Gestión de Roles del Equipo</span>
+                  <span style={{ fontSize: 11, background: '#f1f5f9', color: '#334155', padding: '2px 8px', borderRadius: 12, fontWeight: 700 }}>
+                    {allProfiles.length} usuarios
+                  </span>
+                </div>
+                <div style={{ fontSize: 12, color: '#64748b', marginTop: 2 }}>
+                  Clic para {expandirRolesEquipo ? 'ocultar' : 'expandir'} permisos y roles del equipo
+                </div>
+              </div>
+              <span style={{ fontSize: 14, fontWeight: 700, color: '#475569' }}>
+                {expandirRolesEquipo ? '▲ Ocultar' : '▼ Expandir'}
+              </span>
+            </button>
 
-                return (
-                  <div
-                    key={u.id}
-                    style={{
-                      display: 'flex',
-                      justifyContent: 'space-between',
-                      alignItems: 'center',
-                      padding: '10px 12px',
-                      background: esEzequiel ? '#eff6ff' : '#f8fafc',
-                      borderRadius: 8,
-                      border: esEzequiel ? '1px solid #93c5fd' : '1px solid #cbd5e1',
-                      gap: 8
-                    }}
-                  >
-                    <div style={{ fontSize: 13, minWidth: 0 }}>
-                      <div style={{ fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                        {u.nombre || 'Sin nombre'}
-                      </div>
-                      <div style={{ fontSize: 11, color: '#64748b' }}>
-                        Actual: <strong>{getDisplayRole(u.rol, u.email)}</strong>
-                      </div>
-                    </div>
+            {expandirRolesEquipo && (
+              <div style={{ marginTop: 16, paddingTop: 14, borderTop: '1px solid #e2e8f0' }}>
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(260px, 1fr))', gap: 10 }}>
+                  {allProfiles.map(u => {
+                    const esEzequiel = u.nombre && u.nombre.toLowerCase().includes('ezequiel');
+                    const estaActualizando = updatingRoleUserId === u.id;
+                    const esUsuarioActual = u.id === profile.id;
 
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
-                      {esEzequiel && u.rol !== 'admin' && (
-                        <button
-                          type="button"
-                          disabled={estaActualizando}
-                          onClick={() => handleChangeUserRole(u, 'admin')}
-                          style={{
-                            padding: '6px 8px',
-                            borderRadius: 6,
-                            border: 'none',
-                            background: '#2563eb',
-                            color: '#fff',
-                            fontSize: 11,
-                            fontWeight: 700,
-                            cursor: estaActualizando ? 'not-allowed' : 'pointer'
-                          }}
-                        >
-                          Hacer Admin
-                        </button>
-                      )}
-
-                      <select
-                        value={u.rol || 'vendedor'}
-                        disabled={esUsuarioActual || estaActualizando}
-                        onChange={e => handleChangeUserRole(u, e.target.value)}
+                    return (
+                      <div
+                        key={u.id}
                         style={{
-                          padding: '6px 8px',
-                          borderRadius: 6,
-                          border: '1px solid #94a3b8',
-                          fontSize: 12,
-                          fontWeight: 600,
-                          cursor: esUsuarioActual || estaActualizando ? 'not-allowed' : 'pointer',
-                          background: '#fff'
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          padding: '10px 12px',
+                          background: esEzequiel ? '#eff6ff' : '#f8fafc',
+                          borderRadius: 8,
+                          border: esEzequiel ? '1px solid #93c5fd' : '1px solid #cbd5e1',
+                          gap: 8
                         }}
                       >
-                        <option value="vendedor">Vendedor</option>
-                        <option value="stock_manager">Gestor de Stock</option>
-                        <option value="admin">Administrador/a</option>
-                      </select>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
+                        <div style={{ fontSize: 13, minWidth: 0 }}>
+                          <div style={{ fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {u.nombre || 'Sin nombre'}
+                          </div>
+                          <div style={{ fontSize: 11, color: '#64748b' }}>
+                            Actual: <strong>{getDisplayRole(u.rol, u.email)}</strong>
+                          </div>
+                        </div>
+
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+                          {esEzequiel && u.rol !== 'admin' && (
+                            <button
+                              type="button"
+                              disabled={estaActualizando}
+                              onClick={() => handleChangeUserRole(u, 'admin')}
+                              style={{
+                                padding: '6px 8px',
+                                borderRadius: 6,
+                                border: 'none',
+                                background: '#2563eb',
+                                color: '#fff',
+                                fontSize: 11,
+                                fontWeight: 700,
+                                cursor: estaActualizando ? 'not-allowed' : 'pointer'
+                              }}
+                            >
+                              Hacer Admin
+                            </button>
+                          )}
+
+                          <select
+                            value={u.rol || 'vendedor'}
+                            disabled={esUsuarioActual || estaActualizando}
+                            onChange={e => handleChangeUserRole(u, e.target.value)}
+                            style={{
+                              padding: '6px 8px',
+                              borderRadius: 6,
+                              border: '1px solid #94a3b8',
+                              fontSize: 12,
+                              fontWeight: 600,
+                              cursor: esUsuarioActual || estaActualizando ? 'not-allowed' : 'pointer',
+                              background: '#fff'
+                            }}
+                          >
+                            <option value="vendedor">Vendedor</option>
+                            <option value="stock_manager">Gestor de Stock</option>
+                            <option value="admin">Administrador/a</option>
+                          </select>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -1389,24 +1644,49 @@ export default function App() {
               onChange={e => setFilters({...filters, chasis: e.target.value})} 
               style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', background: '#0f172a', color: '#fff' }} 
             />
-            <input 
-              placeholder="Marca" 
-              value={filters.marca} 
-              onChange={e => setFilters({...filters, marca: e.target.value})} 
-              style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', background: '#0f172a', color: '#fff' }} 
+
+            <MultiSelectFilterDropdown
+              label="Marcas"
+              emptyText="Marca (múltiple)"
+              options={opcionesMarca}
+              selectedValues={filters.marcas}
+              onChange={val => {
+                const nextFilters = { ...filters, marcas: val };
+                aplicarFiltrosLocales(vehicles, reservations, vistaActual, nextFilters, orden);
+                setFilters(nextFilters);
+              }}
+              isOpen={openDropdown === 'marca'}
+              onToggleOpen={open => setOpenDropdown(open ? 'marca' : null)}
             />
-            <input 
-              placeholder="Modelo" 
-              value={filters.modelo} 
-              onChange={e => setFilters({...filters, modelo: e.target.value})} 
-              style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', background: '#0f172a', color: '#fff' }} 
+
+            <MultiSelectFilterDropdown
+              label="Modelos"
+              emptyText="Modelo (múltiple)"
+              options={opcionesModelo}
+              selectedValues={filters.modelos}
+              onChange={val => {
+                const nextFilters = { ...filters, modelos: val };
+                aplicarFiltrosLocales(vehicles, reservations, vistaActual, nextFilters, orden);
+                setFilters(nextFilters);
+              }}
+              isOpen={openDropdown === 'modelo'}
+              onToggleOpen={open => setOpenDropdown(open ? 'modelo' : null)}
             />
-            <input 
-              placeholder="Año" 
-              value={filters.anio} 
-              onChange={e => setFilters({...filters, anio: e.target.value})} 
-              style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', background: '#0f172a', color: '#fff' }} 
+
+            <MultiSelectFilterDropdown
+              label="Años"
+              emptyText="Año (múltiple)"
+              options={opcionesAnio}
+              selectedValues={filters.anios}
+              onChange={val => {
+                const nextFilters = { ...filters, anios: val };
+                aplicarFiltrosLocales(vehicles, reservations, vistaActual, nextFilters, orden);
+                setFilters(nextFilters);
+              }}
+              isOpen={openDropdown === 'anio'}
+              onToggleOpen={open => setOpenDropdown(open ? 'anio' : null)}
             />
+
             <select
               value={filters.vendedorId}
               onChange={e => setFilters({...filters, vendedorId: e.target.value})}
