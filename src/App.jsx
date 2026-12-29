@@ -183,7 +183,9 @@ export default function App() {
   const [allProfiles, setAllProfiles] = useState([]);
   const [updatingRoleUserId, setUpdatingRoleUserId] = useState(null);
 
-  // Historial de accesos / login_logs y presencia en línea (solo Gerardo, plegado por defecto)
+  const [reassignDrafts, setReassignDrafts] = useState({});
+  const [reassigningResId, setReassigningResId] = useState(null);
+
   const [loginLogs, setLoginLogs] = useState([]);
   const [expandirHistorialLogin, setExpandirHistorialLogin] = useState(false);
   const [expandirRolesEquipo, setExpandirRolesEquipo] = useState(false);
@@ -194,7 +196,7 @@ export default function App() {
 
   const [historialPrecios, setHistorialPrecios] = useState([]);
 
-  const [vistaActual, setVistaActual] = useState('todos'); 
+  const [vistaActual, setVistaActual] = useState('todos');
   const [orden, setOrden] = useState('recientes');
   const [selectedVehicleIds, setSelectedVehicleIds] = useState([]);
 
@@ -202,6 +204,13 @@ export default function App() {
   const [editingCar, setEditingCar] = useState(null);
   const [extendingResId, setExtendingResId] = useState(null);
   const [nuevaFechaExt, setNuevaFechaExt] = useState('');
+
+  // Estados para levantar / reactivar reservas caídas
+  const [liftingCar, setLiftingCar] = useState(null);
+  const [liftClienteNombre, setLiftClienteNombre] = useState('');
+  const [liftClienteDoc, setLiftClienteDoc] = useState('');
+  const [liftVendedorId, setLiftVendedorId] = useState('');
+  const [liftFechaLimite, setLiftFechaLimite] = useState('');
 
   const [showMasiveExtendModal, setShowMasiveExtendModal] = useState(false);
   const [masiveFechaExt, setMasiveFechaExt] = useState('');
@@ -271,7 +280,7 @@ export default function App() {
     if (!refNo) return;
     const URL_GOOGLE_SHEETS = "PEGÁ_AQUÍ_LA_URL_DE_TU_APLICACION_WEB_DE_APPS_SCRIPT";
     if (URL_GOOGLE_SHEETS.includes("PEGÁ_AQUÍ")) return;
-    
+
     try {
       await fetch(URL_GOOGLE_SHEETS, {
         method: "POST",
@@ -527,6 +536,65 @@ export default function App() {
     }
   }
 
+  async function handleReassignReservationCreator(reservationObj, nuevoVendedorId) {
+    if (!esSuperAdminGerardo) {
+      return alert('Solo el Superadministrador puede cambiar el creador de una reserva/factura.');
+    }
+    if (!reservationObj || !nuevoVendedorId || nuevoVendedorId === reservationObj.vendedor_id) {
+      return;
+    }
+
+    const nuevoPerfil = allProfiles.find(p => p.id === nuevoVendedorId);
+    const nuevoNombre = nuevoPerfil?.nombre || nuevoPerfil?.email || 'Usuario';
+
+    setReassigningResId(reservationObj.id);
+    try {
+      const { data, error } = await supabase
+        .from('reservations')
+        .update({ vendedor_id: nuevoVendedorId })
+        .eq('id', reservationObj.id)
+        .select('*, profiles(nombre, email)')
+        .single();
+
+      if (error) {
+        alert('Error al cambiar el creador de la reserva: ' + error.message);
+        return;
+      }
+
+      const updatedRes = {
+        ...reservationObj,
+        ...(data || {}),
+        vendedor_id: nuevoVendedorId,
+        profiles: data?.profiles || { nombre: nuevoNombre, email: nuevoPerfil?.email || '' }
+      };
+
+      setReservations(prev =>
+        prev.map(r => (r.id === reservationObj.id ? updatedRes : r))
+      );
+
+      setReassignDrafts(prev => {
+        const next = { ...prev };
+        delete next[reservationObj.id];
+        return next;
+      });
+
+      const vehiculoAfectado = vehicles.find(v => v.id === reservationObj.vehicle_id);
+      if (vehiculoAfectado) {
+        await sincronizarConGoogleSheets(
+          vehiculoAfectado.ref_no,
+          vehiculoAfectado.estado || 'reservado',
+          reservationObj.cliente_nombre || '',
+          nuevoNombre
+        );
+      }
+
+      await loadAllData(true);
+      alert(`✅ Creador de la reserva/factura actualizado a ${nuevoNombre}.`);
+    } finally {
+      setReassigningResId(null);
+    }
+  }
+
   async function loadAllData(esGerardoActual = esSuperAdminGerardo) {
     const { data: rData } = await supabase.from('reservations').select('*, profiles(nombre, email)').order('fecha_inicio', { ascending: false });
     const reservasActualizadas = rData || [];
@@ -534,7 +602,7 @@ export default function App() {
 
     const { data: pData } = await supabase.from('payment_receipts').select('*, profiles!payment_receipts_vendedor_id_fkey(nombre, email)').order('subido_el', { ascending: false });
     if (pData) setReceipts(pData || []);
-    
+
     const { data: hData } = await supabase.from('historial_precios').select('*, profiles(nombre)').order('fecha', { ascending: false });
     if (hData) setHistorialPrecios(hData || []);
 
@@ -561,7 +629,7 @@ export default function App() {
 
   async function loadVehiclesByView(vista, reservasOverride = null) {
     let query = supabase.from('vehicles').select('*');
-    
+
     if (vista === 'vendidos') {
       query = query.eq('estado', 'vendido');
     } else {
@@ -620,7 +688,7 @@ export default function App() {
       const matchChasis =
         currentFilters.chasis === '' ||
         (car.vin_chasis && car.vin_chasis.toLowerCase().includes(currentFilters.chasis.toLowerCase()));
-      
+
       let matchRef = true;
       if (currentFilters.refNo && currentFilters.refNo.trim() !== '') {
         const refsBuscadas = currentFilters.refNo
@@ -646,19 +714,22 @@ export default function App() {
 
   async function checkExpiredReservations(now) {
     if (reservations.length === 0) return;
-    for (const res of reservations) {
-      if (['activa', 'extendida', 'revision_pago'].includes(res.estado) && new Date(res.fecha_limite) <= now) {
-        await supabase.from('reservations').update({ estado: 'vencida' }).eq('id', res.id);
-        await supabase.from('vehicles').update({ estado: 'disponible' }).eq('id', res.vehicle_id);
-        
-        const vehiculoAfectado = vehicles.find(v => v.id === res.vehicle_id);
-        if (vehiculoAfectado) {
-          sincronizarConGoogleSheets(vehiculoAfectado.ref_no, 'disponible', '', '');
-        }
+    const expiradas = reservations.filter(
+      res => ['activa', 'extendida', 'revision_pago'].includes(res.estado) && new Date(res.fecha_limite) <= now
+    );
+    if (expiradas.length === 0) return;
 
-        loadAllData();
+    for (const res of expiradas) {
+      await supabase.from('reservations').update({ estado: 'vencida' }).eq('id', res.id);
+      await supabase.from('vehicles').update({ estado: 'disponible' }).eq('id', res.vehicle_id);
+
+      const vehiculoAfectado = vehicles.find(v => v.id === res.vehicle_id);
+      if (vehiculoAfectado) {
+        sincronizarConGoogleSheets(vehiculoAfectado.ref_no, 'disponible', '', '');
       }
     }
+
+    await loadAllData(esSuperAdminGerardo);
   }
 
   async function handleLogin(e) {
@@ -678,17 +749,17 @@ export default function App() {
   async function handleCreateVehicle(e) {
     e.preventDefault();
     const { error } = await supabase.from('vehicles').insert([{
-      ...newCar, 
-      precio: parseFloat(newCar.precio), 
+      ...newCar,
+      precio: parseFloat(newCar.precio),
       anio: parseInt(newCar.anio),
-      estado: 'en_taller_logistica', 
-      publicado_para_venta: false, 
+      estado: 'en_taller_logistica',
+      publicado_para_venta: false,
       creado_por: profile.id
     }]);
     if (error) alert('Error: ' + error.message);
     else {
       setNewCar({ ref_no: '', vin_chasis: '', marca: 'Toyota', modelo: '', anio: 2020, color: '', precio: '', imagen_url: '' });
-      loadAllData();
+      loadAllData(esSuperAdminGerardo);
       alert('Vehículo guardado en Stock Interno.');
     }
   }
@@ -730,13 +801,13 @@ export default function App() {
     }
 
     setEditingCar(null);
-    loadAllData();
+    loadAllData(esSuperAdminGerardo);
     alert('¡Vehículo actualizado con éxito!');
   }
 
   async function handlePublishVehicle(carId) {
     await supabase.from('vehicles').update({ publicado_para_venta: true, estado: 'disponible' }).eq('id', carId);
-    loadAllData();
+    loadAllData(esSuperAdminGerardo);
   }
 
   async function eliminarVehiculosEnBD(ids) {
@@ -793,7 +864,7 @@ export default function App() {
     setVehicles(prev => prev.filter(v => !deletedIds.includes(v.id)));
     setFilteredVehicles(prev => prev.filter(v => !deletedIds.includes(v.id)));
     setSelectedVehicleIds(prev => prev.filter(id => !deletedIds.includes(id)));
-    await loadAllData();
+    await loadAllData(esSuperAdminGerardo);
     alert('Vehículo eliminado con éxito.');
   }
 
@@ -812,7 +883,7 @@ export default function App() {
     setVehicles(prev => prev.filter(v => !deletedIds.includes(v.id)));
     setFilteredVehicles(prev => prev.filter(v => !deletedIds.includes(v.id)));
     setSelectedVehicleIds([]);
-    await loadAllData();
+    await loadAllData(esSuperAdminGerardo);
 
     if (deletedIds.length < totalSeleccionadas) {
       alert(`Se eliminaron ${deletedIds.length} de ${totalSeleccionadas} unidades. Revisá permisos RLS en Supabase.`);
@@ -821,12 +892,96 @@ export default function App() {
     }
   }
 
+  function abrirModalLevantarReserva(car) {
+    const historialUnidad = reservations
+      .filter(r => r.vehicle_id === car.id)
+      .sort((a, b) => new Date(b.fecha_limite || b.fecha_inicio) - new Date(a.fecha_limite || a.fecha_inicio));
+
+    const ultima = historialUnidad[0] || null;
+    const defaultFecha = new Date(Date.now() + 48 * 3600 * 1000).toISOString().slice(0, 16);
+
+    setLiftingCar({ car, lastRes: ultima });
+    setLiftClienteNombre(ultima?.cliente_nombre || '');
+    setLiftClienteDoc(ultima?.cliente_doc || '');
+    setLiftVendedorId(ultima?.vendedor_id || profile.id);
+    setLiftFechaLimite(defaultFecha);
+  }
+
+  async function handleLiftReservation(e) {
+    e.preventDefault();
+    if (!liftingCar) return;
+    if (profile.rol !== 'admin') return alert('Solo administradores pueden levantar reservas caídas.');
+    if (!liftFechaLimite) return alert('Seleccioná una nueva fecha y hora límite.');
+
+    const { car, lastRes } = liftingCar;
+    const nuevaFechaISO = new Date(liftFechaLimite).toISOString();
+
+    await supabase
+      .from('reservations')
+      .update({ estado: 'cancelada_por_admin' })
+      .eq('vehicle_id', car.id)
+      .in('estado', ['activa', 'extendida', 'revision_pago']);
+
+    let resError = null;
+
+    if (lastRes && ['vencida', 'cancelada', 'cancelada_por_admin'].includes(lastRes.estado)) {
+      const { error } = await supabase
+        .from('reservations')
+        .update({
+          vendedor_id: liftVendedorId || profile.id,
+          cliente_nombre: liftClienteNombre.trim(),
+          cliente_doc: liftClienteDoc.trim(),
+          fecha_limite: nuevaFechaISO,
+          estado: 'extendida'
+        })
+        .eq('id', lastRes.id);
+      resError = error;
+    } else {
+      const { error } = await supabase
+        .from('reservations')
+        .insert([{
+          vehicle_id: car.id,
+          vendedor_id: liftVendedorId || profile.id,
+          cliente_nombre: liftClienteNombre.trim(),
+          cliente_doc: liftClienteDoc.trim(),
+          fecha_limite: nuevaFechaISO,
+          estado: 'activa'
+        }]);
+      resError = error;
+    }
+
+    if (resError) {
+      return alert('Error al levantar la reserva: ' + resError.message);
+    }
+
+    const { error: carError } = await supabase
+      .from('vehicles')
+      .update({ estado: 'reservado', publicado_para_venta: true })
+      .eq('id', car.id);
+
+    if (carError) {
+      return alert('Se reactivó la reserva, pero falló actualizar el vehículo: ' + carError.message);
+    }
+
+    const vendedorPerfil = allProfiles.find(p => p.id === (liftVendedorId || profile.id));
+    await sincronizarConGoogleSheets(
+      car.ref_no,
+      'reservado',
+      liftClienteNombre.trim(),
+      vendedorPerfil?.nombre || profile.nombre
+    );
+
+    setLiftingCar(null);
+    await loadAllData(esSuperAdminGerardo);
+    alert(`✅ Reserva levantada para ${car.marca} ${car.modelo} (${car.ref_no || car.vin_chasis}).`);
+  }
+
   async function handleSaveExtendedDate(resId) {
     if (!nuevaFechaExt) return alert('Selecciona una fecha y hora válidas.');
 
-    const { error } = await supabase.from('reservations').update({ 
-      fecha_limite: new Date(nuevaFechaExt).toISOString(), 
-      estado: 'extendida' 
+    const { error } = await supabase.from('reservations').update({
+      fecha_limite: new Date(nuevaFechaExt).toISOString(),
+      estado: 'extendida'
     }).eq('id', resId);
 
     if (error) {
@@ -834,7 +989,7 @@ export default function App() {
     } else {
       setExtendingResId(null);
       setNuevaFechaExt('');
-      loadAllData();
+      loadAllData(esSuperAdminGerardo);
       alert('¡Reserva extendida exitosamente!');
     }
   }
@@ -857,9 +1012,9 @@ export default function App() {
     let extendidas = 0;
 
     for (const activeRes of reservasActivasSeleccionadas) {
-      const { error } = await supabase.from('reservations').update({ 
-        fecha_limite: nuevaFechaISO, 
-        estado: 'extendida' 
+      const { error } = await supabase.from('reservations').update({
+        fecha_limite: nuevaFechaISO,
+        estado: 'extendida'
       }).eq('id', activeRes.id);
 
       if (!error) extendidas++;
@@ -868,7 +1023,7 @@ export default function App() {
     setShowMasiveExtendModal(false);
     setMasiveFechaExt('');
     setSelectedVehicleIds([]);
-    await loadAllData();
+    await loadAllData(esSuperAdminGerardo);
     alert(`✅ Se extendieron ${extendidas} reserva(s) exitosamente.`);
   }
 
@@ -897,16 +1052,18 @@ export default function App() {
         continue;
       }
 
-      const ultimaReservaCaida = reservations.find(
-        r => r.vehicle_id === carId &&
-             r.vendedor_id === profile.id &&
-             ['vencida', 'cancelada', 'cancelada_por_admin'].includes(r.estado)
-      );
-      if (ultimaReservaCaida) {
-        const fechaCaida = new Date(ultimaReservaCaida.fecha_limite || ultimaReservaCaida.fecha_inicio);
-        if (currentTime - fechaCaida < 24 * 3600 * 1000) {
-          omitidas++;
-          continue;
+      if (profile.rol !== 'admin') {
+        const ultimaReservaCaida = reservations.find(
+          r => r.vehicle_id === carId &&
+               r.vendedor_id === profile.id &&
+               ['vencida', 'cancelada', 'cancelada_por_admin'].includes(r.estado)
+        );
+        if (ultimaReservaCaida) {
+          const fechaCaida = new Date(ultimaReservaCaida.fecha_limite || ultimaReservaCaida.fecha_inicio);
+          if (currentTime - fechaCaida < 24 * 3600 * 1000) {
+            omitidas++;
+            continue;
+          }
         }
       }
 
@@ -932,7 +1089,7 @@ export default function App() {
     setMasiveClienteNombre('');
     setMasiveClienteDoc('');
     setSelectedVehicleIds([]);
-    await loadAllData();
+    await loadAllData(esSuperAdminGerardo);
 
     if (reservadas === 0) {
       alert('No se pudo reservar ninguna de las unidades seleccionadas (verificá que estén disponibles y habilitadas para venta).');
@@ -973,7 +1130,7 @@ export default function App() {
   }
 
   function exportarAExcel() {
-    const autosAExportar = selectedVehicleIds.length > 0 
+    const autosAExportar = selectedVehicleIds.length > 0
       ? filteredVehicles.filter(car => selectedVehicleIds.includes(car.id))
       : filteredVehicles;
 
@@ -982,11 +1139,11 @@ export default function App() {
     }
 
     const headers = ['Nro Referencia', 'Chasis / VIN', 'Marca', 'Modelo', 'Anio', 'Color', 'Precio ($)', 'Estado', 'Vendedor'];
-    
+
     const rows = autosAExportar.map(car => {
       const activeRes = reservations.find(r => r.vehicle_id === car.id && ['activa', 'revision_pago', 'extendida'].includes(r.estado));
       const estaReservado = Boolean(activeRes && new Date(activeRes.fecha_limite) > new Date());
-      
+
       let estadoTexto = 'DISPONIBLE';
       if (car.estado === 'vendido') {
         estadoTexto = 'VENDIDO';
@@ -1025,21 +1182,23 @@ export default function App() {
     e.preventDefault();
     if (!selectedCar) return;
 
-    const ultimaReservaCaida = reservations.find(
-      r => r.vehicle_id === selectedCar.id && 
-           r.vendedor_id === profile.id && 
-           ['vencida', 'cancelada', 'cancelada_por_admin'].includes(r.estado)
-    );
+    if (profile.rol !== 'admin') {
+      const ultimaReservaCaida = reservations.find(
+        r => r.vehicle_id === selectedCar.id &&
+             r.vendedor_id === profile.id &&
+             ['vencida', 'cancelada', 'cancelada_por_admin'].includes(r.estado)
+      );
 
-    if (ultimaReservaCaida) {
-      const fechaCaida = new Date(ultimaReservaCaida.fecha_limite || ultimaReservaCaida.fecha_inicio);
-      const msTranscurridos = currentTime - fechaCaida;
-      const ms24Horas = 24 * 3600 * 1000;
+      if (ultimaReservaCaida) {
+        const fechaCaida = new Date(ultimaReservaCaida.fecha_limite || ultimaReservaCaida.fecha_inicio);
+        const msTranscurridos = currentTime - fechaCaida;
+        const ms24Horas = 24 * 3600 * 1000;
 
-      if (msTranscurridos < ms24Horas) {
-        const horasRestantes = Math.ceil((ms24Horas - msTranscurridos) / 3600000);
-        setSelectedCar(null);
-        return alert(`🚫 Estás penalizado en esta unidad específica por 24 horas debido a una reserva caída. Podés reservar cualquier otro vehículo, pero este unitario estará disponible para vos en ${horasRestantes} hora(s).`);
+        if (msTranscurridos < ms24Horas) {
+          const horasRestantes = Math.ceil((ms24Horas - msTranscurridos) / 3600000);
+          setSelectedCar(null);
+          return alert(`🚫 Estás penalizado en esta unidad específica por 24 horas debido a una reserva caída. Podés reservar cualquier otro vehículo, pero este unitario estará disponible para vos en ${horasRestantes} hora(s).`);
+        }
       }
     }
 
@@ -1051,11 +1210,11 @@ export default function App() {
 
     if (error) return alert('Error al reservar: ' + error.message);
     await supabase.from('vehicles').update({ estado: 'reservado' }).eq('id', selectedCar.id);
-    
+
     await sincronizarConGoogleSheets(selectedCar.ref_no, 'reservado', clienteNombre, profile.nombre);
 
     setSelectedCar(null); setClienteNombre(''); setClienteDoc('');
-    loadAllData();
+    loadAllData(esSuperAdminGerardo);
     alert('¡Vehículo reservado con éxito!');
   }
 
@@ -1076,7 +1235,7 @@ export default function App() {
     await supabase.from('reservations').update({ estado: 'revision_pago' }).eq('id', selectedReservation.id);
     await supabase.from('vehicles').update({ estado: 'seña_en_revision' }).eq('id', selectedReservation.vehicle_id);
     setUploading(false); setSelectedReservation(null); setMonto(''); setBanco(''); setNroComprobante(''); setArchivo(null);
-    loadAllData();
+    loadAllData(esSuperAdminGerardo);
   }
 
   async function handleCancelMyReservation(reservationId, carId) {
@@ -1120,13 +1279,13 @@ export default function App() {
       await sincronizarConGoogleSheets(vehiculoAfectado.ref_no, 'disponible', '', '');
     }
 
-    await loadAllData();
+    await loadAllData(esSuperAdminGerardo);
     alert('¡Reserva anulada correctamente! El vehículo ya está disponible en el stock.');
   }
 
   async function handleAdminCancelReservation(reservationId, carId) {
     if (!confirm('⚠️ [ADMIN] ¿Estás seguro de dar de baja la reserva activa de este vendedor? El vehículo volverá a estar disponible inmediatamente.')) return;
-    
+
     await supabase.from('reservations').update({ estado: 'cancelada' }).eq('id', reservationId);
     await supabase.from('vehicles').update({ estado: 'disponible' }).eq('id', carId);
 
@@ -1138,7 +1297,7 @@ export default function App() {
       await sincronizarConGoogleSheets(vehiculoAfectado.ref_no, 'disponible', '', '');
     }
 
-    loadAllData();
+    loadAllData(esSuperAdminGerardo);
     alert('Reserva dada de baja por el administrador con éxito.');
   }
 
@@ -1155,7 +1314,7 @@ export default function App() {
       await sincronizarConGoogleSheets(vehiculoAfectado.ref_no, nuevoEstado, '', '');
     }
 
-    loadAllData();
+    loadAllData(esSuperAdminGerardo);
   }
 
   function formatTimeRemaining(fechaLimite) {
@@ -1586,8 +1745,8 @@ export default function App() {
           <div style={{ display: 'flex', alignItems: 'center', gap: 12, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, background: '#fff', padding: '4px 8px', borderRadius: 8, border: '1px solid #cbd5e1' }}>
               <span style={{ fontSize: 12, fontWeight: 'bold', color: '#475569' }}>Ordenar:</span>
-              <select 
-                value={orden} 
+              <select
+                value={orden}
                 onChange={e => setOrden(e.target.value)}
                 style={{ border: 'none', background: 'transparent', fontSize: 13, fontWeight: 600, cursor: 'pointer', outline: 'none', color: '#0f172a' }}
               >
@@ -1600,26 +1759,26 @@ export default function App() {
             </div>
 
             <div style={{ display: 'flex', background: '#e2e8f0', padding: 4, borderRadius: 8, gap: 4 }}>
-              <button 
+              <button
                 onClick={() => setVistaActual('todos')}
                 style={{ padding: '6px 14px', borderRadius: 6, border: 'none', background: vistaActual === 'todos' ? '#0f172a' : 'transparent', color: vistaActual === 'todos' ? '#fff' : '#475569', fontWeight: 600, cursor: 'pointer', fontSize: 13 }}
               >
                 📦 Todos (Stock Total)
               </button>
-              <button 
+              <button
                 onClick={() => setVistaActual('activos')}
                 style={{ padding: '6px 14px', borderRadius: 6, border: 'none', background: vistaActual === 'activos' ? '#16a34a' : 'transparent', color: vistaActual === 'activos' ? '#fff' : '#475569', fontWeight: 600, cursor: 'pointer', fontSize: 13 }}
               >
                 🟢 Disponibles / Stock
               </button>
-              <button 
+              <button
                 onClick={() => setVistaActual('reservados')}
                 style={{ padding: '6px 14px', borderRadius: 6, border: 'none', background: vistaActual === 'reservados' ? '#d97706' : 'transparent', color: vistaActual === 'reservados' ? '#fff' : '#475569', fontWeight: 600, cursor: 'pointer', fontSize: 13 }}
               >
                 🔒 Reservados
               </button>
               {profile.rol === 'admin' && (
-                <button 
+                <button
                   onClick={() => setVistaActual('vendidos')}
                   style={{ padding: '6px 14px', borderRadius: 6, border: 'none', background: vistaActual === 'vendidos' ? '#16a34a' : 'transparent', color: vistaActual === 'vendidos' ? '#fff' : '#475569', fontWeight: 600, cursor: 'pointer', fontSize: 13 }}
                 >
@@ -1632,17 +1791,17 @@ export default function App() {
 
         <div style={{ background: '#1e293b', padding: 16, borderRadius: 10, marginBottom: 20, border: '1px solid #334155' }}>
           <form onSubmit={handleSearchFilters} style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(140px, 1fr))', gap: 10, marginBottom: 12 }}>
-            <input 
-              placeholder="Ref (Ej: CF325349, CF325353)" 
-              value={filters.refNo} 
-              onChange={e => setFilters({...filters, refNo: e.target.value})} 
-              style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', background: '#0f172a', color: '#fff' }} 
+            <input
+              placeholder="Ref (Ej: CF325349, CF325353)"
+              value={filters.refNo}
+              onChange={e => setFilters({...filters, refNo: e.target.value})}
+              style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', background: '#0f172a', color: '#fff' }}
             />
-            <input 
-              placeholder="Chasis / VIN" 
-              value={filters.chasis} 
-              onChange={e => setFilters({...filters, chasis: e.target.value})} 
-              style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', background: '#0f172a', color: '#fff' }} 
+            <input
+              placeholder="Chasis / VIN"
+              value={filters.chasis}
+              onChange={e => setFilters({...filters, chasis: e.target.value})}
+              style={{ padding: 8, borderRadius: 6, border: '1px solid #475569', background: '#0f172a', color: '#fff' }}
             />
 
             <MultiSelectFilterDropdown
@@ -1701,9 +1860,9 @@ export default function App() {
 
           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 10, borderTop: '1px solid #334155', paddingTop: 12 }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
-              <button 
-                type="button" 
-                onClick={handleSelectAll} 
+              <button
+                type="button"
+                onClick={handleSelectAll}
                 style={{ background: '#334155', color: '#fff', border: 'none', padding: '8px 12px', borderRadius: 6, cursor: 'pointer', fontSize: 12, fontWeight: 600 }}
               >
                 {selectedVehicleIds.length === filteredVehicles.length && filteredVehicles.length > 0 ? 'Deseleccionar Todos' : 'Seleccionar Todos'}
@@ -1713,7 +1872,7 @@ export default function App() {
               </span>
 
               {selectedVehicleIds.length > 0 && profile.rol !== 'stock_manager' && vistaActual !== 'vendidos' && (
-                <button 
+                <button
                   type="button"
                   onClick={() => setShowMasiveReserveModal(true)}
                   style={{ background: '#2563eb', color: '#fff', border: 'none', padding: '8px 12px', borderRadius: 6, cursor: 'pointer', fontWeight: 600, fontSize: 12 }}
@@ -1724,7 +1883,7 @@ export default function App() {
 
               {esAdmin && selectedVehicleIds.length > 0 && (
                 <>
-                  <button 
+                  <button
                     type="button"
                     onClick={() => setShowMasiveExtendModal(true)}
                     style={{ background: '#d97706', color: '#fff', border: 'none', padding: '8px 12px', borderRadius: 6, cursor: 'pointer', fontWeight: 600, fontSize: 12 }}
@@ -1732,7 +1891,7 @@ export default function App() {
                     📅 Extender Seleccionadas ({selectedVehicleIds.length})
                   </button>
 
-                  <button 
+                  <button
                     type="button"
                     onClick={handleMasiveDelete}
                     style={{ background: '#dc2626', color: '#fff', border: 'none', padding: '8px 12px', borderRadius: 6, cursor: 'pointer', fontWeight: 600, fontSize: 12 }}
@@ -1742,9 +1901,9 @@ export default function App() {
                 </>
               )}
 
-              <button 
-                type="button" 
-                onClick={exportarAExcel} 
+              <button
+                type="button"
+                onClick={exportarAExcel}
                 style={{ background: '#16a34a', color: '#fff', border: 'none', padding: '8px 14px', borderRadius: 6, cursor: 'pointer', fontWeight: 600, display: 'flex', alignItems: 'center', gap: 6, fontSize: 13 }}
               >
                 📊 Descargar Excel ({selectedVehicleIds.length > 0 ? selectedVehicleIds.length : 'Todos'})
@@ -1752,16 +1911,16 @@ export default function App() {
             </div>
 
             <div style={{ display: 'flex', gap: 8 }}>
-              <button 
-                type="button" 
-                onClick={handleResetFilters} 
+              <button
+                type="button"
+                onClick={handleResetFilters}
                 style={{ background: '#475569', color: '#fff', border: 'none', padding: '8px 16px', borderRadius: 6, cursor: 'pointer', fontWeight: 600 }}
               >
                 Reset
               </button>
-              <button 
-                type="button" 
-                onClick={handleSearchFilters} 
+              <button
+                type="button"
+                onClick={handleSearchFilters}
                 style={{ background: '#2563eb', color: '#fff', border: 'none', padding: '8px 20px', borderRadius: 6, cursor: 'pointer', fontWeight: 600 }}
               >
                 BUSCAR
@@ -1787,13 +1946,13 @@ export default function App() {
             const ahorro = huboBaja ? Number(car.precio_anterior) - Number(car.precio) : 0;
 
             const ultimaReservaCaida = reservations.find(
-              r => r.vehicle_id === car.id && 
-                   r.vendedor_id === profile.id && 
+              r => r.vehicle_id === car.id &&
+                   r.vendedor_id === profile.id &&
                    ['vencida', 'cancelada', 'cancelada_por_admin'].includes(r.estado)
             );
 
             let estaPenalizadoEnUnidad = false;
-            if (ultimaReservaCaida) {
+            if (profile.rol !== 'admin' && ultimaReservaCaida) {
               const fechaCaida = new Date(ultimaReservaCaida.fecha_limite || ultimaReservaCaida.fecha_inicio);
               const msTranscurridos = currentTime - fechaCaida;
               const ms24Horas = 24 * 3600 * 1000;
@@ -1802,9 +1961,14 @@ export default function App() {
               }
             }
 
+            const draftCreatorId = activeRes
+              ? (reassignDrafts[activeRes.id] ?? activeRes.vendedor_id ?? '')
+              : '';
+            const isReassigningThis = activeRes && reassigningResId === activeRes.id;
+
             return (
               <div key={car.id} style={{ background: '#fff', borderRadius: 10, overflow: 'hidden', border: isSelected ? '2px solid #2563eb' : '1px solid #e2e8f0', display: 'flex', flexDirection: 'column', position: 'relative' }}>
-                
+
                 {huboBaja && (
                   <span style={{ position: 'absolute', top: 10, right: 10, zIndex: 10, background: '#ef4444', color: '#fff', fontSize: 11, fontWeight: 'bold', padding: '4px 8px', borderRadius: 6, boxShadow: '0 2px 4px rgba(0,0,0,0.2)' }}>
                     ¡Bajó ${ahorro.toLocaleString()}! 📉
@@ -1812,9 +1976,9 @@ export default function App() {
                 )}
 
                 <div style={{ position: 'absolute', top: 10, left: 10, zIndex: 10, background: 'rgba(0,0,0,0.6)', padding: '4px 8px', borderRadius: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
-                  <input 
-                    type="checkbox" 
-                    checked={isSelected} 
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
                     onChange={() => toggleSelectVehicle(car.id)}
                     style={{ width: 16, height: 16, cursor: 'pointer' }}
                   />
@@ -1826,7 +1990,7 @@ export default function App() {
                 ) : (
                   <div style={{ width: '100%', height: 120, background: '#e2e8f0', display: 'flex', alignItems: 'center', justifyContent: 'center', color: '#64748b', fontSize: 13 }}>Sin Fotografía</div>
                 )}
-                
+
                 <div style={{ padding: 16, display: 'flex', flexDirection: 'column', flex: 1, justifyContent: 'space-between' }}>
                   <div>
                     <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 12, color: '#64748b', marginBottom: 4 }}>
@@ -1839,7 +2003,7 @@ export default function App() {
                       <span>VIN: {car.vin_chasis}</span>
                     </div>
                     <h4 style={{ margin: '6px 0' }}>{car.marca} {car.modelo} ({car.anio})</h4>
-                    
+
                     <div style={{ margin: '0 0 6px', fontSize: 14 }}>
                       Color: {car.color} —{' '}
                       {huboBaja && (
@@ -1851,7 +2015,7 @@ export default function App() {
                         ${Number(car.precio).toLocaleString()}
                       </strong>
                     </div>
-                    
+
                     {esAdmin && (
                       <div style={{ fontSize: 12, color: '#2563eb', fontWeight: 'bold', marginBottom: 10, background: '#eff6ff', padding: '4px 8px', borderRadius: 4, display: 'inline-block' }}>
                         {calcularDiasEnStock(car.creado_el)}
@@ -1859,16 +2023,16 @@ export default function App() {
                     )}
                   </div>
 
-                  <button 
-                    onClick={() => setSelectedCarDetail(car)} 
+                  <button
+                    onClick={() => setSelectedCarDetail(car)}
                     style={{ width: '100%', padding: 8, marginBottom: 8, background: '#475569', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
                   >
                     🔍 Ver Detalles
                   </button>
 
                   {esStockManagerOAdmin && (
-                    <button 
-                      onClick={() => setEditingCar(car)} 
+                    <button
+                      onClick={() => setEditingCar(car)}
                       style={{ width: '100%', padding: 8, marginBottom: 12, background: '#d97706', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 13, fontWeight: 600 }}
                     >
                       ✏️ Editar Unidad
@@ -1877,19 +2041,64 @@ export default function App() {
 
                   {activeRes && (activeRes.vendedor_id === profile.id || esAdmin) && (
                     <div style={{ background: '#fffbeb', border: '1px solid #fde68a', padding: 10, borderRadius: 8, fontSize: 13, marginBottom: 12 }}>
-                      <div><strong>Vendedor/a:</strong> {activeRes.profiles?.nombre}</div>
+                      <div><strong>Vendedor/a:</strong> {activeRes.profiles?.nombre || allProfiles.find(p => p.id === activeRes.vendedor_id)?.nombre || 'N/D'}</div>
                       <div><strong>Cliente:</strong> {activeRes.cliente_nombre}</div>
                       <div style={{ color: '#dc2626', fontWeight: 700, marginTop: 4, marginBottom: 6 }}>⏱ {formatTimeRemaining(activeRes.fecha_limite)}</div>
-                      
+
+                      {esSuperAdminGerardo && (
+                        <div style={{ background: '#fef9c3', border: '1px dashed #eab308', padding: 8, borderRadius: 6, marginBottom: 8 }}>
+                          <label style={{ display: 'block', fontSize: 11, fontWeight: 700, color: '#854d0e', marginBottom: 4 }}>
+                            👑 Creador de Reserva / Factura (Superadmin):
+                          </label>
+                          <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                            <select
+                              value={draftCreatorId}
+                              disabled={isReassigningThis}
+                              onChange={e =>
+                                setReassignDrafts(prev => ({
+                                  ...prev,
+                                  [activeRes.id]: e.target.value
+                                }))
+                              }
+                              style={{ flex: 1, padding: '5px 6px', fontSize: 12, borderRadius: 4, border: '1px solid #ca8a04', background: '#fff' }}
+                            >
+                              {allProfiles.map(p => (
+                                <option key={p.id} value={p.id}>
+                                  {p.nombre || p.email}
+                                </option>
+                              ))}
+                            </select>
+                            <button
+                              type="button"
+                              disabled={isReassigningThis || !draftCreatorId || draftCreatorId === activeRes.vendedor_id}
+                              onClick={() => handleReassignReservationCreator(activeRes, draftCreatorId)}
+                              style={{
+                                padding: '5px 8px',
+                                fontSize: 11,
+                                fontWeight: 700,
+                                borderRadius: 4,
+                                border: 'none',
+                                background: '#1d4ed8',
+                                color: '#fff',
+                                cursor: isReassigningThis || !draftCreatorId || draftCreatorId === activeRes.vendedor_id ? 'not-allowed' : 'pointer',
+                                opacity: isReassigningThis || !draftCreatorId || draftCreatorId === activeRes.vendedor_id ? 0.55 : 1
+                              }}
+                            >
+                              {isReassigningThis ? '...' : 'Asignar'}
+                            </button>
+                          </div>
+                        </div>
+                      )}
+
                       {esAdmin && (
                         <div>
                           {!isExtending ? (
-                            <button 
+                            <button
                               onClick={() => {
                                 setExtendingResId(activeRes.id);
                                 const d = new Date(activeRes.fecha_limite);
                                 setNuevaFechaExt(d.toISOString().slice(0, 16));
-                              }} 
+                              }}
                               style={{ width: '100%', padding: 6, background: '#d97706', color: '#fff', border: 'none', borderRadius: 4, cursor: 'pointer', fontSize: 12, fontWeight: 'bold', marginBottom: 6 }}
                             >
                               📅 Extender Reserva (Calendario)
@@ -1897,21 +2106,21 @@ export default function App() {
                           ) : (
                             <div style={{ background: '#fef3c7', padding: 8, borderRadius: 6, border: '1px solid #f59e0b', marginBottom: 6 }}>
                               <label style={{ fontSize: 11, fontWeight: 'bold', display: 'block', marginBottom: 4 }}>Nueva Fecha y Hora:</label>
-                              <input 
-                                type="datetime-local" 
-                                value={nuevaFechaExt} 
+                              <input
+                                type="datetime-local"
+                                value={nuevaFechaExt}
                                 onChange={e => setNuevaFechaExt(e.target.value)}
                                 style={{ width: '100%', padding: 6, fontSize: 12, marginBottom: 6, boxSizing: 'border-box' }}
                               />
                               <div style={{ display: 'flex', gap: 4 }}>
-                                <button 
-                                  onClick={() => setExtendingResId(null)} 
+                                <button
+                                  onClick={() => setExtendingResId(null)}
                                   style={{ flex: 1, padding: 4, background: '#64748b', color: '#fff', border: 'none', borderRadius: 4, cursor: 'pointer', fontSize: 11 }}
                                 >
                                   Cancelar
                                 </button>
-                                <button 
-                                  onClick={() => handleSaveExtendedDate(activeRes.id)} 
+                                <button
+                                  onClick={() => handleSaveExtendedDate(activeRes.id)}
                                   style={{ flex: 1, padding: 4, background: '#16a34a', color: '#fff', border: 'none', borderRadius: 4, cursor: 'pointer', fontSize: 11, fontWeight: 'bold' }}
                                 >
                                   Guardar
@@ -1920,7 +2129,7 @@ export default function App() {
                             </div>
                           )}
 
-                          <button 
+                          <button
                             onClick={() => handleAdminCancelReservation(activeRes.id, car.id)}
                             style={{ width: '100%', padding: 6, background: '#dc2626', color: '#fff', border: 'none', borderRadius: 4, cursor: 'pointer', fontSize: 12, fontWeight: 'bold' }}
                           >
@@ -1937,37 +2146,37 @@ export default function App() {
                         {esAdmin && !car.publicado_para_venta && (
                           <button onClick={() => handlePublishVehicle(car.id)} style={{ width: '100%', padding: 10, background: '#2563eb', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', marginBottom: 8 }}>🚀 Habilitar Venta</button>
                         )}
-                        
+
                         {estaReservado ? (
-                          <button 
-                            disabled 
+                          <button
+                            disabled
                             style={{ width: '100%', padding: 10, background: '#cbd5e1', color: '#475569', border: 'none', borderRadius: 6, cursor: 'not-allowed', marginBottom: 8, fontWeight: 'bold' }}
                           >
                             🔒 UNIDAD RESERVADA
                           </button>
                         ) : (
                           car.publicado_para_venta && profile.rol !== 'stock_manager' && (
-                            <button 
-                              onClick={() => setSelectedCar(car)} 
+                            <button
+                              onClick={() => setSelectedCar(car)}
                               disabled={estaPenalizadoEnUnidad}
-                              style={{ 
-                                width: '100%', 
-                                padding: 10, 
-                                background: estaPenalizadoEnUnidad ? '#94a3b8' : '#0f172a', 
-                                color: '#fff', 
-                                border: 'none', 
-                                borderRadius: 6, 
-                                cursor: estaPenalizadoEnUnidad ? 'not-allowed' : 'pointer', 
-                                marginBottom: 8 
+                              style={{
+                                width: '100%',
+                                padding: 10,
+                                background: estaPenalizadoEnUnidad ? '#94a3b8' : '#0f172a',
+                                color: '#fff',
+                                border: 'none',
+                                borderRadius: 6,
+                                cursor: estaPenalizadoEnUnidad ? 'not-allowed' : 'pointer',
+                                marginBottom: 8
                               }}
                             >
-                              {estaPenalizadoEnUnidad 
-                                ? '🚫 Penalizado (24h en esta unidad)' 
+                              {estaPenalizadoEnUnidad
+                                ? '🚫 Penalizado (24h en esta unidad)'
                                 : '📌 Reservar'}
                             </button>
                           )
                         )}
-                        
+
                         {activeRes && (activeRes.vendedor_id === profile.id || esAdmin) && (
                           <button onClick={() => setSelectedReservation(activeRes)} style={{ width: '100%', padding: 10, background: '#d97706', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', marginBottom: 6 }}>📎 Subir Transferencia</button>
                         )}
@@ -1980,6 +2189,16 @@ export default function App() {
 
                     {esAdmin && (
                       <div style={{ display: 'flex', gap: 8, marginTop: 4, flexDirection: 'column' }}>
+                        {!estaReservado && car.estado !== 'vendido' && (
+                          <button
+                            type="button"
+                            onClick={() => abrirModalLevantarReserva(car)}
+                            style={{ width: '100%', padding: 8, background: '#7c3aed', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontSize: 13, fontWeight: 700 }}
+                          >
+                            🔼 Levantar Reserva Caída
+                          </button>
+                        )}
+
                         <div style={{ display: 'flex', gap: 8, flexDirection: 'column' }}>
                           {car.estado === 'vendido' ? (
                             <button onClick={() => handleReleaseOrSell(car.id, 'disponible')} style={{ width: '100%', padding: 8, background: '#2563eb', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer' }}>Volver a Stock</button>
@@ -2001,6 +2220,64 @@ export default function App() {
             );
           })}
         </div>
+
+        {liftingCar && (
+          <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 16 }}>
+            <form onSubmit={handleLiftReservation} style={{ background: '#fff', padding: 24, borderRadius: 12, width: '100%', maxWidth: 400 }}>
+              <h3 style={{ marginTop: 0, marginBottom: 6 }}>🔼 Levantar Reserva Caída</h3>
+              <p style={{ fontSize: 12, color: '#64748b', marginTop: 0, marginBottom: 14 }}>
+                {liftingCar.car.marca} {liftingCar.car.modelo} — Ref: <strong>{liftingCar.car.ref_no || 'N/D'}</strong>
+              </p>
+
+              <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginBottom: 4 }}>Vendedor / Creador:</label>
+              <select
+                value={liftVendedorId}
+                onChange={e => setLiftVendedorId(e.target.value)}
+                style={{ width: '100%', padding: 8, marginBottom: 10, boxSizing: 'border-box' }}
+              >
+                {allProfiles.map(p => (
+                  <option key={p.id} value={p.id}>{p.nombre || p.email}</option>
+                ))}
+              </select>
+
+              <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginBottom: 4 }}>Cliente:</label>
+              <input
+                placeholder="Nombre del Cliente"
+                value={liftClienteNombre}
+                onChange={e => setLiftClienteNombre(e.target.value)}
+                required
+                style={{ width: '100%', padding: 8, marginBottom: 10, boxSizing: 'border-box' }}
+              />
+
+              <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginBottom: 4 }}>CI / RUC:</label>
+              <input
+                placeholder="CI / RUC del Cliente"
+                value={liftClienteDoc}
+                onChange={e => setLiftClienteDoc(e.target.value)}
+                required
+                style={{ width: '100%', padding: 8, marginBottom: 10, boxSizing: 'border-box' }}
+              />
+
+              <label style={{ fontSize: 12, fontWeight: 700, display: 'block', marginBottom: 4 }}>Nueva Fecha y Hora Límite:</label>
+              <input
+                type="datetime-local"
+                value={liftFechaLimite}
+                onChange={e => setLiftFechaLimite(e.target.value)}
+                required
+                style={{ width: '100%', padding: 8, marginBottom: 16, boxSizing: 'border-box' }}
+              />
+
+              <div style={{ display: 'flex', gap: 8 }}>
+                <button type="button" onClick={() => setLiftingCar(null)} style={{ flex: 1, padding: 10, background: '#64748b', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer' }}>
+                  Cancelar
+                </button>
+                <button type="submit" style={{ flex: 1, padding: 10, background: '#7c3aed', color: '#fff', border: 'none', borderRadius: 6, cursor: 'pointer', fontWeight: 700 }}>
+                  Levantar Reserva
+                </button>
+              </div>
+            </form>
+          </div>
+        )}
 
         {showMasiveReserveModal && (
           <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.6)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 16 }}>
@@ -2032,9 +2309,9 @@ export default function App() {
                 Se aplicará la nueva fecha y hora límite a las <strong>{selectedVehicleIds.length}</strong> unidades seleccionadas.
               </p>
               <label style={{ fontSize: 12, fontWeight: 'bold', display: 'block', marginBottom: 6 }}>Nueva Fecha y Hora Límite:</label>
-              <input 
-                type="datetime-local" 
-                value={masiveFechaExt} 
+              <input
+                type="datetime-local"
+                value={masiveFechaExt}
                 onChange={e => setMasiveFechaExt(e.target.value)}
                 style={{ width: '100%', padding: 8, fontSize: 13, marginBottom: 16, boxSizing: 'border-box' }}
               />
@@ -2053,25 +2330,25 @@ export default function App() {
               <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                 <label style={{ fontSize: 12, fontWeight: 'bold' }}>Nro. Referencia:</label>
                 <input value={editingCar.ref_no || ''} onChange={e => setEditingCar({...editingCar, ref_no: e.target.value})} style={{ padding: 8 }} />
-                
+
                 <label style={{ fontSize: 12, fontWeight: 'bold' }}>Chasis / VIN:</label>
                 <input value={editingCar.vin_chasis || ''} onChange={e => setEditingCar({...editingCar, vin_chasis: e.target.value})} required style={{ padding: 8 }} />
-                
+
                 <label style={{ fontSize: 12, fontWeight: 'bold' }}>Marca:</label>
                 <input value={editingCar.marca || ''} onChange={e => setEditingCar({...editingCar, marca: e.target.value})} required style={{ padding: 8 }} />
-                
+
                 <label style={{ fontSize: 12, fontWeight: 'bold' }}>Modelo:</label>
                 <input value={editingCar.modelo || ''} onChange={e => setEditingCar({...editingCar, modelo: e.target.value})} required style={{ padding: 8 }} />
-                
+
                 <label style={{ fontSize: 12, fontWeight: 'bold' }}>Año:</label>
                 <input type="number" value={editingCar.anio || ''} onChange={e => setEditingCar({...editingCar, anio: e.target.value})} required style={{ padding: 8 }} />
-                
+
                 <label style={{ fontSize: 12, fontWeight: 'bold' }}>Color:</label>
                 <input value={editingCar.color || ''} onChange={e => setEditingCar({...editingCar, color: e.target.value})} required style={{ padding: 8 }} />
-                
+
                 <label style={{ fontSize: 12, fontWeight: 'bold' }}>Precio ($):</label>
                 <input type="number" value={editingCar.precio || ''} onChange={e => setEditingCar({...editingCar, precio: e.target.value})} required style={{ padding: 8 }} />
-                
+
                 <label style={{ fontSize: 12, fontWeight: 'bold' }}>URL de la Foto (Link):</label>
                 <input value={editingCar.imagen_url || ''} onChange={e => setEditingCar({...editingCar, imagen_url: e.target.value})} style={{ padding: 8 }} />
               </div>
@@ -2143,13 +2420,50 @@ export default function App() {
                           textoFechaLimite = `Vence el: ${fechaLimiteObj.toLocaleString()}`;
                         }
 
+                        const esReservaVigente = ['activa', 'revision_pago', 'extendida'].includes(hist.estado) && new Date(hist.fecha_limite) > currentTime;
+                        const draftHistId = reassignDrafts[hist.id] ?? hist.vendedor_id ?? '';
+
                         return (
                           <div key={hist.id} style={{ background: '#f1f5f9', padding: 10, borderRadius: 6, border: '1px solid #cbd5e1', fontSize: 13 }}>
-                            <div><strong>Vendedor/a:</strong> {hist.profiles?.nombre || 'N/D'} ({hist.profiles?.email || 'N/D'})</div>
+                            <div><strong>Vendedor/a:</strong> {hist.profiles?.nombre || allProfiles.find(p => p.id === hist.vendedor_id)?.nombre || 'N/D'} ({hist.profiles?.email || 'N/D'})</div>
                             <div><strong>Cliente:</strong> {hist.cliente_nombre} (CI/RUC: {hist.cliente_doc})</div>
                             <div><strong>Estado de Reserva:</strong> <span style={{ color: hist.estado === 'vencida' ? '#dc2626' : '#16a34a', fontWeight: 'bold' }}>{hist.estado.toUpperCase()}</span></div>
                             <div style={{ fontSize: 11, color: '#64748b', marginTop: 2 }}>Iniciado el: {new Date(hist.fecha_inicio).toLocaleString()}</div>
                             <div style={{ fontSize: 11, color: '#b91c1c', marginTop: 2, fontWeight: 'bold' }}>{textoFechaLimite}</div>
+
+                            {esSuperAdminGerardo && esReservaVigente && (
+                              <div style={{ marginTop: 8, paddingTop: 8, borderTop: '1px solid #cbd5e1', display: 'flex', gap: 6, alignItems: 'center' }}>
+                                <span style={{ fontSize: 11, fontWeight: 700, color: '#1e293b' }}>Creador:</span>
+                                <select
+                                  value={draftHistId}
+                                  disabled={reassigningResId === hist.id}
+                                  onChange={e => setReassignDrafts(prev => ({ ...prev, [hist.id]: e.target.value }))}
+                                  style={{ flex: 1, padding: '4px 6px', fontSize: 12, borderRadius: 4, border: '1px solid #94a3b8', background: '#fff' }}
+                                >
+                                  {allProfiles.map(p => (
+                                    <option key={p.id} value={p.id}>{p.nombre || p.email}</option>
+                                  ))}
+                                </select>
+                                <button
+                                  type="button"
+                                  disabled={reassigningResId === hist.id || !draftHistId || draftHistId === hist.vendedor_id}
+                                  onClick={() => handleReassignReservationCreator(hist, draftHistId)}
+                                  style={{
+                                    padding: '4px 8px',
+                                    fontSize: 11,
+                                    fontWeight: 700,
+                                    borderRadius: 4,
+                                    border: 'none',
+                                    background: '#1d4ed8',
+                                    color: '#fff',
+                                    cursor: reassigningResId === hist.id || !draftHistId || draftHistId === hist.vendedor_id ? 'not-allowed' : 'pointer',
+                                    opacity: reassigningResId === hist.id || !draftHistId || draftHistId === hist.vendedor_id ? 0.55 : 1
+                                  }}
+                                >
+                                  {reassigningResId === hist.id ? '...' : 'Cambiar'}
+                                </button>
+                              </div>
+                            )}
                           </div>
                         );
                       })}
